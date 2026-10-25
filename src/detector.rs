@@ -252,9 +252,31 @@ pub(crate) fn detect_from_document(
     // Pages read whose form content ran past the scan's byte budget.
     let mut pages_past_form_budget = 0u32;
 
+    // Each page's analysis depends on no other page, so native builds analyze
+    // the sampled pages in parallel up front; the loop below reads them in page
+    // order as before. A scan that may stop early analyzes as it goes instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut analyzed: HashMap<u32, PageAnalysis> = if allow_early_exit {
+        HashMap::new()
+    } else {
+        use rayon::prelude::*;
+        sample_indices
+            .par_iter()
+            .filter_map(|page_num| {
+                pages
+                    .get(page_num)
+                    .map(|&page_id| (*page_num, analyze_page_content(doc, page_id)))
+            })
+            .collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut analyzed: HashMap<u32, PageAnalysis> = HashMap::new();
+
     for page_num in &sample_indices {
         if let Some(&page_id) = pages.get(page_num) {
-            let analysis = analyze_page_content(doc, page_id);
+            let analysis = analyzed
+                .remove(page_num)
+                .unwrap_or_else(|| analyze_page_content(doc, page_id));
             pages_actually_sampled += 1;
             log::debug!(
                 "page {}: text_ops={} executed_text_ops={} hidden_text_ops={} images={} image_count={} template={} covering_image={} form_bytes={} form_bytes_exceeded={} unique_chars={} alphanum={} path_ops={} vector_text={} image_area={} identity_h_no_tounicode={} type3_only={} font_changes={} decodable_fonts={}",
@@ -431,15 +453,18 @@ pub(crate) fn detect_from_document(
         PdfType::TextBased => Vec::new(),
         PdfType::Scanned | PdfType::ImageBased => (1..=total_pages).collect(),
         PdfType::Mixed => {
+            let unsampled: Vec<u32> = (1..=total_pages)
+                .filter(|page_num| !analysis_cache.contains_key(page_num))
+                .collect();
+            let mut fresh = analyze_pages(doc, &pages, &unsampled);
             let mut ocr_pages = Vec::new();
             for page_num in 1..=total_pages {
                 let analysis = if let Some(cached) = analysis_cache.get(&page_num) {
                     cached.clone()
-                } else if let Some(&page_id) = pages.get(&page_num) {
+                } else if let Some(a) = fresh.remove(&page_num) {
                     // Cache the fresh analysis so the reason-classification pass
                     // below sees the real signals (vector_text, etc.) instead of
                     // defaulting to "scanned".
-                    let a = analyze_page_content(doc, page_id);
                     analysis_cache.insert(page_num, a.clone());
                     a
                 } else {
@@ -488,12 +513,17 @@ pub(crate) fn detect_from_document(
     // Check uncached pages too (when not all pages were sampled).
     // Use analyze_page_content to get usage-based font checks (P1 + P2 fix).
     if pages_needing_ocr.len() < total_pages as usize {
+        let unchecked: Vec<u32> = (1..=total_pages)
+            .filter(|page_num| {
+                !analysis_cache.contains_key(page_num) && !pages_needing_ocr.contains(page_num)
+            })
+            .collect();
+        let mut fresh = analyze_pages(doc, &pages, &unchecked);
         for page_num in 1..=total_pages {
             if analysis_cache.contains_key(&page_num) || pages_needing_ocr.contains(&page_num) {
                 continue;
             }
-            if let Some(&page_id) = pages.get(&page_num) {
-                let analysis = analyze_page_content(doc, page_id);
+            if let Some(analysis) = fresh.remove(&page_num) {
                 if analysis.has_identity_h_no_tounicode || analysis.has_only_type3_fonts {
                     pages_needing_ocr.push(page_num);
                     // Cache so the reason pass reports suspected_garbled_text
@@ -863,6 +893,29 @@ fn resolve_with_shadowing(
                 }
             }
         }
+    }
+}
+
+/// [`analyze_page_content`] of each of the given pages (1-indexed) the document
+/// has, in parallel on native builds: each page's analysis depends on no other.
+fn analyze_pages(
+    doc: &Document,
+    pages: &std::collections::BTreeMap<u32, ObjectId>,
+    page_nums: &[u32],
+) -> HashMap<u32, PageAnalysis> {
+    let analyze = |page_num: &u32| {
+        pages
+            .get(page_num)
+            .map(|&page_id| (*page_num, analyze_page_content(doc, page_id)))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        page_nums.par_iter().filter_map(analyze).collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        page_nums.iter().filter_map(analyze).collect()
     }
 }
 

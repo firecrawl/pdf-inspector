@@ -26,8 +26,9 @@ pub(crate) type CMapCoverageByFont =
 /// codes with it.
 /// The name a font's coverage is counted under — its `/BaseFont` name, or
 /// its resource name without one — shared by every run of the font on the
-/// page rather than copied for each.
-pub(crate) type FontLabel = std::rc::Rc<str>;
+/// page rather than copied for each. An `Arc`, so pages can be extracted on
+/// several threads.
+pub(crate) type FontLabel = std::sync::Arc<str>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RunCoverage {

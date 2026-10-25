@@ -698,6 +698,22 @@ fn extract_pages_markdown_mem_impl(
     let mut supplemental_ocr_regions = BTreeMap::new();
     let lopdf_pages = doc.get_pages();
 
+    // Each page's OCR signals rescan its content stream and depend on no other
+    // page, so native builds compute them in parallel before the loop.
+    let page_signal = |&page_0idx: &u32| {
+        lopdf_pages
+            .get(&(page_0idx + 1))
+            .map(|&page_id| (page_0idx + 1, detector::page_ocr_signals(&doc, page_id)))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let ocr_signals: HashMap<u32, detector::PageOcrSignals> = {
+        use rayon::prelude::*;
+        pages_slice.par_iter().filter_map(page_signal).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let ocr_signals: HashMap<u32, detector::PageOcrSignals> =
+        pages_slice.iter().filter_map(page_signal).collect();
+
     for &page_0idx in pages_slice {
         // Out-of-range pages → empty + needs_ocr
         if page_0idx >= page_count {
@@ -767,10 +783,7 @@ fn extract_pages_markdown_mem_impl(
         // text layer it extracts describes the raster rather than being
         // the page's content. All three signals share one
         // analyze_page_content pass — see page_ocr_signals's doc comment.
-        let signals = lopdf_pages
-            .get(&page_1idx)
-            .map(|&page_id| detector::page_ocr_signals(&doc, page_id))
-            .unwrap_or_default();
+        let signals = ocr_signals.get(&page_1idx).copied().unwrap_or_default();
         let has_template_image = signals.template_image_needs_ocr;
         let has_vector_text = signals.has_vector_text;
         let has_invisible_text_layer = signals.has_invisible_text_layer;

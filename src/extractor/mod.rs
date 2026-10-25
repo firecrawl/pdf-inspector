@@ -654,9 +654,6 @@ fn extract_positioned_text_impl(
     let mut gid_encoded_pages: HashSet<u32> = HashSet::new();
     // Per font, the codes shown through its CMap over every extracted page.
     let mut cmap_coverage = CMapCoverageByFont::new();
-    // Embedded-font style flags are document-scoped: the same font program
-    // is shared across pages, so parse it once, not once per page.
-    let mut style_cache = FontStyleCache::new();
     // Pages whose coordinate frame was turned (see `PageRotation`): the
     // document-level annotation items appended below must follow.
     let mut page_rotations: PageRotations = HashMap::new();
@@ -667,21 +664,55 @@ fn extract_positioned_text_impl(
     let page_id_to_num: HashMap<ObjectId, u32> =
         pages.iter().map(|(num, &id)| (id, *num)).collect();
 
-    for (page_num, &page_id) in pages.iter() {
-        if let Some(filter) = page_filter {
-            if !filter.contains(page_num) {
-                continue;
-            }
-        }
-        let page_result = extract_page_text_items_with_options(
-            doc,
-            page_id,
-            *page_num,
-            font_cmaps,
-            options,
-            &mut style_cache,
-            &mut FormWalkBudget::new(),
-        );
+    let selected: Vec<(u32, ObjectId)> = pages
+        .iter()
+        .filter(|(page_num, _)| page_filter.is_none_or(|filter| filter.contains(page_num)))
+        .map(|(page_num, &page_id)| (*page_num, page_id))
+        .collect();
+    // Interpreting each page's content stream is most of a document's time and
+    // depends on no other page, so native builds run the pages in parallel and
+    // keep their results in page order for the document-wide steps below.
+    // Embedded-font style flags are document-scoped: the same font program is
+    // shared across pages, so each thread parses it once, not once per page.
+    #[cfg(not(target_arch = "wasm32"))]
+    let page_results: Vec<_> = {
+        use rayon::prelude::*;
+        selected
+            .par_iter()
+            .map_init(FontStyleCache::new, |style_cache, &(page_num, page_id)| {
+                extract_page_text_items_with_options(
+                    doc,
+                    page_id,
+                    page_num,
+                    font_cmaps,
+                    options,
+                    style_cache,
+                    &mut FormWalkBudget::new(),
+                )
+            })
+            .collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let page_results: Vec<_> = {
+        let mut style_cache = FontStyleCache::new();
+        selected
+            .iter()
+            .map(|&(page_num, page_id)| {
+                extract_page_text_items_with_options(
+                    doc,
+                    page_id,
+                    page_num,
+                    font_cmaps,
+                    options,
+                    &mut style_cache,
+                    &mut FormWalkBudget::new(),
+                )
+            })
+            .collect()
+    };
+
+    for (&(page_num, page_id), page_result) in selected.iter().zip(page_results) {
+        let page_num = &page_num;
         let (
             (mut items, mut rects, mut lines),
             has_gid_fonts,
