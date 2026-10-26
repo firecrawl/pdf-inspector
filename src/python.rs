@@ -966,15 +966,15 @@ fn process_pdf_with_ocr_bytes(
 
 /// Fast detection only — no text extraction or markdown.
 #[pyfunction]
-fn detect_pdf(path: &str) -> PyResult<PyPdfResult> {
-    let result = crate::detect_pdf(path).map_err(to_py_err)?;
+fn detect_pdf(py: Python<'_>, path: &str) -> PyResult<PyPdfResult> {
+    let result = py.allow_threads(|| crate::detect_pdf(path)).map_err(to_py_err)?;
     Ok(to_py_result(result))
 }
 
 /// Fast detection from bytes — no text extraction or markdown.
 #[pyfunction]
-fn detect_pdf_bytes(data: &[u8]) -> PyResult<PyPdfResult> {
-    let result = crate::detect_pdf_mem(data).map_err(to_py_err)?;
+fn detect_pdf_bytes(py: Python<'_>, data: &[u8]) -> PyResult<PyPdfResult> {
+    let result = py.allow_threads(|| crate::detect_pdf_mem(data)).map_err(to_py_err)?;
     Ok(to_py_result(result))
 }
 
@@ -1293,10 +1293,13 @@ fn extract_text_in_regions_bytes(
 #[pyfunction]
 #[pyo3(signature = (path, pages=None))]
 fn extract_pages_markdown(
+    py: Python<'_>,
     path: &str,
     pages: Option<Vec<u32>>,
 ) -> PyResult<PyPagesExtractionResult> {
-    let result = crate::extract_pages_markdown(path, pages.as_deref()).map_err(to_py_err)?;
+    let result = py
+        .allow_threads(|| crate::extract_pages_markdown(path, pages.as_deref()))
+        .map_err(to_py_err)?;
     Ok(to_py_pages_result(result))
 }
 
@@ -1306,10 +1309,13 @@ fn extract_pages_markdown(
 #[pyfunction]
 #[pyo3(signature = (data, pages=None))]
 fn extract_pages_markdown_bytes(
+    py: Python<'_>,
     data: &[u8],
     pages: Option<Vec<u32>>,
 ) -> PyResult<PyPagesExtractionResult> {
-    let result = crate::extract_pages_markdown_mem(data, pages.as_deref()).map_err(to_py_err)?;
+    let result = py
+        .allow_threads(|| crate::extract_pages_markdown_mem(data, pages.as_deref()))
+        .map_err(to_py_err)?;
     Ok(to_py_pages_result(result))
 }
 
