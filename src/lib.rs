@@ -368,7 +368,41 @@ pub fn process_pdf_with_options<P: AsRef<Path>>(
     let (doc, page_count) =
         load_document_from_path_with_password(&path, options.password.as_deref())?;
 
-    process_document(doc, page_count, options, start)
+    process_document(&doc, page_count, options, start)
+}
+
+/// Load a PDF file once, for [`detect_loaded`] and
+/// [`extract_pages_markdown_loaded`] to share: they give what [`detect_pdf`]
+/// and [`extract_pages_markdown`] give for the same file, without each
+/// parsing it again. Returns the document and its page count.
+pub fn load_pdf<P: AsRef<Path>>(path: P) -> Result<(Document, u32), PdfError> {
+    validate_pdf_file(&path)?;
+    let buffer = read_file(path.as_ref())?;
+    validate_pdf_bytes(&buffer)?;
+    load_document_from_mem_with_password(&buffer, None)
+}
+
+/// [`detect_pdf`] on a document from [`load_pdf`].
+pub fn detect_loaded(doc: &Document, page_count: u32) -> Result<PdfProcessResult, PdfError> {
+    let start = ProcessingTimer::start();
+    process_document(doc, page_count, PdfOptions::detect_only(), start)
+}
+
+/// [`extract_pages_markdown`] on a document from [`load_pdf`].
+pub fn extract_pages_markdown_loaded(
+    doc: &Document,
+    page_count: u32,
+    pages: Option<&[u32]>,
+) -> Result<PagesExtractionResult, PdfError> {
+    extract_pages_markdown_from_doc(
+        doc,
+        page_count,
+        pages,
+        &MarkdownOptions::default(),
+        false,
+        false,
+    )
+    .map(|extraction| extraction.result)
 }
 
 /// Process a PDF from a memory buffer with full extraction.
@@ -394,7 +428,7 @@ pub fn process_pdf_mem_with_options(
     let (doc, page_count) =
         load_document_from_mem_with_password(buffer, options.password.as_deref())?;
 
-    process_document(doc, page_count, options, start)
+    process_document(&doc, page_count, options, start)
 }
 
 // =========================================================================
@@ -642,7 +676,48 @@ fn extract_pages_markdown_mem_impl(
     let mut doc = doc;
     #[cfg(not(all(feature = "ocr", not(target_arch = "wasm32"))))]
     let _ = (repairs, render_repairs);
-    let font_cmaps = FontCMaps::from_doc(&doc);
+    let extraction = extract_pages_markdown_from_doc(
+        &doc,
+        page_count,
+        pages,
+        markdown_options,
+        strip_repeated_headers_footers,
+        preserve_ocr_candidates,
+    )?;
+    // A renderer reading the original bytes would clip a repaired form
+    // to nothing, so the OCR pipeline renders the repaired document.
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    let extraction = InternalPagesExtraction {
+        render_bytes: if render_repairs && repairs.repaired_forms() {
+            // A renderer given the original bytes would clip the repaired
+            // forms to nothing again, so a copy that cannot be written is
+            // an error, not a fallback.
+            Some(
+                form_bbox_repair::serialize_for_rendering(&mut doc).ok_or_else(|| {
+                    PdfError::Parse(
+                        "the repaired document could not be written for rendering".to_string(),
+                    )
+                })?,
+            )
+        } else {
+            None
+        },
+        ..extraction
+    };
+    Ok(extraction)
+}
+
+/// [`extract_pages_markdown_mem_impl`] on a document already loaded, without
+/// the copy of a repaired document for rendering.
+fn extract_pages_markdown_from_doc(
+    doc: &Document,
+    page_count: u32,
+    pages: Option<&[u32]>,
+    markdown_options: &MarkdownOptions,
+    strip_repeated_headers_footers: bool,
+    preserve_ocr_candidates: bool,
+) -> Result<InternalPagesExtraction, PdfError> {
+    let font_cmaps = FontCMaps::from_doc(doc);
 
     // Extract ALL pages to get accurate, document-wide font stats. A malformed
     // unselected page cannot make a valid requested page fail, but errors on a
@@ -656,12 +731,12 @@ fn extract_pages_markdown_mem_impl(
     let ((all_items, all_rects, all_lines), page_thresholds, gid_pages, _page_rotations, _) =
         if let Some(required_pages) = required_pages.as_ref() {
             extractor::extract_positioned_text_for_document_analysis(
-                &doc,
+                doc,
                 &font_cmaps,
                 required_pages,
             )?
         } else {
-            extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?
+            extractor::extract_positioned_text_from_doc(doc, &font_cmaps, None)?
         };
     let text_quality = analyze_text_quality(&all_items);
 
@@ -707,7 +782,7 @@ fn extract_pages_markdown_mem_impl(
     let page_signal = |&page_0idx: &u32| {
         lopdf_pages
             .get(&(page_0idx + 1))
-            .map(|&page_id| (page_0idx + 1, detector::page_ocr_signals(&doc, page_id)))
+            .map(|&page_id| (page_0idx + 1, detector::page_ocr_signals(doc, page_id)))
     };
     #[cfg(not(target_arch = "wasm32"))]
     let ocr_signals: HashMap<u32, detector::PageOcrSignals> = {
@@ -931,23 +1006,8 @@ fn extract_pages_markdown_mem_impl(
         page_count,
         #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
         supplemental_ocr_regions,
-        // A renderer reading the original bytes would clip a repaired form
-        // to nothing, so the OCR pipeline renders the repaired document.
         #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
-        render_bytes: if render_repairs && repairs.repaired_forms() {
-            // A renderer given the original bytes would clip the repaired
-            // forms to nothing again, so a copy that cannot be written is
-            // an error, not a fallback.
-            Some(
-                form_bbox_repair::serialize_for_rendering(&mut doc).ok_or_else(|| {
-                    PdfError::Parse(
-                        "the repaired document could not be written for rendering".to_string(),
-                    )
-                })?,
-            )
-        } else {
-            None
-        },
+        render_bytes: None,
     })
 }
 
@@ -4633,13 +4693,13 @@ fn contains_recent_eof_marker(buf: &[u8]) -> bool {
 
 /// Core processing pipeline operating on a pre-loaded document.
 fn process_document(
-    doc: Document,
+    doc: &Document,
     page_count: u32,
     options: PdfOptions,
     start: ProcessingTimer,
 ) -> Result<PdfProcessResult, PdfError> {
     // Step 1 — Detection (cheap: scans content streams for text operators)
-    let detection = detector::detect_from_document(&doc, page_count, &options.detection)?;
+    let detection = detector::detect_from_document(doc, page_count, &options.detection)?;
     let pdf_type = detection.pdf_type;
     let pages_needing_ocr = detection.pages_needing_ocr;
     let title = detection.title;
@@ -4703,12 +4763,12 @@ fn process_document(
 
     // Step 2 — Extraction (reuses the already-loaded document)
     let extracted = {
-        let font_cmaps = FontCMaps::from_doc(&doc);
+        let font_cmaps = FontCMaps::from_doc(doc);
         // Most page-filtered requests extract only the selected pages. Gather
         // other pages only when a selected contextual folio needs cross-page
         // evidence; failures on those context-only pages are non-fatal.
         let result = extractor::extract_positioned_text_with_folio_context(
-            &doc,
+            doc,
             &font_cmaps,
             options.page_filter.as_ref(),
         );
@@ -4731,7 +4791,7 @@ fn process_document(
                     .collect();
                 if is_garbage_text(&sample) || sample.trim().is_empty() {
                     extractor::extract_positioned_text_include_invisible_with_folio_context(
-                        &doc,
+                        doc,
                         &font_cmaps,
                         options.page_filter.as_ref(),
                     )
@@ -4741,7 +4801,7 @@ fn process_document(
             } else {
                 // Normal extraction failed — try invisible as fallback
                 extractor::extract_positioned_text_include_invisible_with_folio_context(
-                    &doc,
+                    doc,
                     &font_cmaps,
                     options.page_filter.as_ref(),
                 )
@@ -4759,7 +4819,7 @@ fn process_document(
     };
 
     // Parse structure tree for tagged PDFs (reuses the loaded document)
-    let (struct_roles, struct_tables) = structure_tree::StructTree::from_doc(&doc)
+    let (struct_roles, struct_tables) = structure_tree::StructTree::from_doc(doc)
         .map(|tree| {
             let page_ids = doc.get_pages();
             let roles = tree.mcid_to_roles(&page_ids);

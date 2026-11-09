@@ -5448,6 +5448,33 @@ fn test_extract_pages_markdown_path_none_returns_all_pages() {
     assert_eq!(result.pages.len() as u32, page_count);
 }
 
+#[test]
+fn test_loaded_pdf_detects_and_extracts_as_the_path_api() {
+    for path in [
+        "tests/fixtures/nexo-price-en.pdf",
+        "tests/fixtures/broken_startxref_pointer.pdf",
+        "tests/fixtures/bare_name_struct.pdf",
+        "tests/fixtures/firecrawl_docs_tagged.pdf",
+    ] {
+        let (doc, page_count) = pdf_inspector::load_pdf(path).unwrap();
+
+        let loaded = pdf_inspector::detect_loaded(&doc, page_count).unwrap();
+        let direct = pdf_inspector::detect_pdf(path).unwrap();
+        assert_eq!(loaded.pdf_type, direct.pdf_type, "{path}");
+        assert_eq!(loaded.page_count, direct.page_count, "{path}");
+        assert_eq!(loaded.pages_needing_ocr, direct.pages_needing_ocr, "{path}");
+        assert_eq!(
+            format!("{:?}", loaded.ocr_reasons_by_page),
+            format!("{:?}", direct.ocr_reasons_by_page),
+            "{path}"
+        );
+
+        let loaded = pdf_inspector::extract_pages_markdown_loaded(&doc, page_count, None).unwrap();
+        let direct = extract_pages_markdown(path, None).unwrap();
+        assert_eq!(format!("{loaded:?}"), format!("{direct:?}"), "{path}");
+    }
+}
+
 // ============================================================================
 // PROBE: investigate dense-cell text-assignment failure mode (failure mode 2)
 // ============================================================================
