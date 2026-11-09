@@ -618,6 +618,15 @@ pub(crate) fn extract_pages_markdown_mem_for_ocr(
     )
 }
 
+/// One page's share of [`extract_pages_markdown_mem_impl`]'s result: its
+/// Markdown, its OCR reasons, and the image regions OCR may read.
+struct PageOutput {
+    page: PageMarkdown,
+    ocr_reasons: Vec<String>,
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    image_regions: Vec<PdfRect>,
+}
+
 fn extract_pages_markdown_mem_impl(
     buffer: &[u8],
     pages: Option<&[u32]>,
@@ -691,11 +700,6 @@ fn extract_pages_markdown_mem_impl(
         }
     };
 
-    let mut results = Vec::with_capacity(pages_slice.len());
-    let mut pages_needing_ocr = Vec::new();
-    let mut ocr_reasons_by_page = BTreeMap::new();
-    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
-    let mut supplemental_ocr_regions = BTreeMap::new();
     let lopdf_pages = doc.get_pages();
 
     // Each page's OCR signals rescan its content stream and depend on no other
@@ -714,54 +718,69 @@ fn extract_pages_markdown_mem_impl(
     let ocr_signals: HashMap<u32, detector::PageOcrSignals> =
         pages_slice.iter().filter_map(page_signal).collect();
 
-    for &page_0idx in pages_slice {
+    // Each page's items, rects and lines, in document order, gathered in one
+    // pass over the document rather than one pass per page.
+    let mut item_indices: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, (item, _)) in all_items.iter().zip(&page_number_removal_mask).enumerate() {
+        if !repeated_header_footer_items.contains(&HeaderFooterItemKey::from(item)) {
+            item_indices.entry(item.page).or_default().push(index);
+        }
+    }
+    let mut rects_by_page: HashMap<u32, Vec<&PdfRect>> = HashMap::new();
+    for rect in &all_rects {
+        rects_by_page.entry(rect.page).or_default().push(rect);
+    }
+    let mut lines_by_page: HashMap<u32, Vec<&types::PdfLine>> = HashMap::new();
+    for line in &all_lines {
+        lines_by_page.entry(line.page).or_default().push(line);
+    }
+
+    // A page's Markdown and OCR verdict depend on no other page, so native
+    // builds convert the pages in parallel; the results keep the caller's order.
+    let page_output = |&page_0idx: &u32| -> PageOutput {
         // Out-of-range pages → empty + needs_ocr
         if page_0idx >= page_count {
-            pages_needing_ocr.push(page_0idx + 1);
-            results.push(PageMarkdown {
-                page: page_0idx,
-                markdown: String::new(),
-                needs_ocr: true,
-                ocr_reason: None,
-            });
-            continue;
+            return PageOutput {
+                page: PageMarkdown {
+                    page: page_0idx,
+                    markdown: String::new(),
+                    needs_ocr: true,
+                    ocr_reason: None,
+                },
+                ocr_reasons: Vec::new(),
+                #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+                image_regions: Vec::new(),
+            };
         }
 
         let page_1idx = page_0idx + 1;
 
-        // Partition items, removal decisions, and rects for this page only.
-        let (page_items, page_number_removal_mask): (Vec<TextItem>, Vec<bool>) = all_items
-            .iter()
-            .zip(&page_number_removal_mask)
-            .filter(|(item, _)| {
-                item.page == page_1idx
-                    && !repeated_header_footer_items.contains(&HeaderFooterItemKey::from(*item))
+        // This page's items, removal decisions, and rects.
+        let (page_items, page_number_removal_mask): (Vec<TextItem>, Vec<bool>) = item_indices
+            .get(&page_1idx)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .map(|&index| (all_items[index].clone(), page_number_removal_mask[index]))
+                    .unzip()
             })
-            .map(|(item, remove)| (item.clone(), *remove))
-            .unzip();
+            .unwrap_or_default();
 
-        let page_rects: Vec<PdfRect> = all_rects
-            .iter()
-            .filter(|r| r.page == page_1idx)
-            .cloned()
-            .collect();
+        let page_rects: Vec<PdfRect> = rects_by_page
+            .get(&page_1idx)
+            .map(|rects| rects.iter().map(|&rect| rect.clone()).collect())
+            .unwrap_or_default();
 
-        let page_lines: Vec<types::PdfLine> = all_lines
-            .iter()
-            .filter(|l| l.page == page_1idx)
-            .cloned()
-            .collect();
+        let page_lines: Vec<types::PdfLine> = lines_by_page
+            .get(&page_1idx)
+            .map(|lines| lines.iter().map(|&line| line.clone()).collect())
+            .unwrap_or_default();
 
         #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
-        {
-            let image_regions: Vec<PdfRect> = page_items
-                .iter()
-                .filter_map(supplemental_ocr_image_region)
-                .collect();
-            if !image_regions.is_empty() {
-                supplemental_ocr_regions.insert(page_1idx, image_regions);
-            }
-        }
+        let image_regions: Vec<PdfRect> = page_items
+            .iter()
+            .filter_map(supplemental_ocr_image_region)
+            .collect();
 
         let has_gid = gid_pages.contains(&page_1idx);
         let has_text_quality_issue = text_quality.pages_needing_ocr.contains(&page_1idx);
@@ -816,6 +835,7 @@ fn extract_pages_markdown_mem_impl(
             )
         };
 
+        let mut ocr_reasons = BTreeMap::new();
         let has_decoding_issue = has_text_quality_issue
             || (!md.is_empty() && (is_cid_garbage(&md) || detect_encoding_issues(&md)));
         // First among a page's reasons, as classification's
@@ -824,26 +844,22 @@ fn extract_pages_markdown_mem_impl(
         // same first reason from both surfaces; the reasons after it keep
         // this surface's own order.
         if has_invisible_text_layer {
-            add_ocr_reason(
-                &mut ocr_reasons_by_page,
-                page_1idx,
-                OCR_REASON_INVISIBLE_TEXT_LAYER,
-            );
+            add_ocr_reason(&mut ocr_reasons, page_1idx, OCR_REASON_INVISIBLE_TEXT_LAYER);
         }
         if has_decoding_issue {
             add_ocr_reason(
-                &mut ocr_reasons_by_page,
+                &mut ocr_reasons,
                 page_1idx,
                 OCR_REASON_SUSPECTED_GARBLED_TEXT,
             );
         }
         if has_template_image {
-            add_ocr_reason(&mut ocr_reasons_by_page, page_1idx, OCR_REASON_SCANNED);
+            add_ocr_reason(&mut ocr_reasons, page_1idx, OCR_REASON_SCANNED);
         }
         if has_vector_text {
-            add_ocr_reason(&mut ocr_reasons_by_page, page_1idx, OCR_REASON_VECTOR_TEXT);
+            add_ocr_reason(&mut ocr_reasons, page_1idx, OCR_REASON_VECTOR_TEXT);
         }
-        let ocr_reason = page_ocr_reason(&ocr_reasons_by_page, page_1idx);
+        let ocr_reason = page_ocr_reason(&ocr_reasons, page_1idx);
 
         let needs_ocr = ocr_reason.is_some()
             || md.trim().is_empty()
@@ -853,24 +869,53 @@ fn extract_pages_markdown_mem_impl(
             || has_vector_text
             || has_invisible_text_layer;
 
-        if needs_ocr {
+        PageOutput {
+            page: PageMarkdown {
+                page: page_0idx,
+                // The public native extractor continues to suppress unreliable
+                // text. The OCR orchestrator retains clean partial text
+                // internally so it can compare/fuse it with OCR before deciding
+                // what is safe to return.
+                markdown: if needs_ocr && !preserve_ocr_candidates {
+                    String::new()
+                } else {
+                    md
+                },
+                needs_ocr,
+                ocr_reason,
+            },
+            ocr_reasons: ocr_reasons.remove(&page_1idx).unwrap_or_default(),
+            #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+            image_regions,
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let outputs: Vec<PageOutput> = {
+        use rayon::prelude::*;
+        pages_slice.par_iter().map(page_output).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let outputs: Vec<PageOutput> = pages_slice.iter().map(page_output).collect();
+
+    let mut results = Vec::with_capacity(pages_slice.len());
+    let mut pages_needing_ocr = Vec::new();
+    let mut ocr_reasons_by_page = BTreeMap::new();
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    let mut supplemental_ocr_regions = BTreeMap::new();
+    for output in outputs {
+        let page_1idx = output.page.page + 1;
+        for reason in &output.ocr_reasons {
+            add_ocr_reason(&mut ocr_reasons_by_page, page_1idx, reason);
+        }
+        if output.page.needs_ocr {
             pages_needing_ocr.push(page_1idx);
         }
-
-        results.push(PageMarkdown {
-            page: page_0idx,
-            // The public native extractor continues to suppress unreliable
-            // text. The OCR orchestrator retains clean partial text
-            // internally so it can compare/fuse it with OCR before deciding
-            // what is safe to return.
-            markdown: if needs_ocr && !preserve_ocr_candidates {
-                String::new()
-            } else {
-                md
-            },
-            needs_ocr,
-            ocr_reason,
-        });
+        #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+        if !output.image_regions.is_empty() {
+            supplemental_ocr_regions.insert(page_1idx, output.image_regions);
+        }
+        results.push(output.page);
     }
 
     Ok(InternalPagesExtraction {
