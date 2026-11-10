@@ -304,6 +304,21 @@ class PagesExtractionResult:
     is_complex: bool
     """True if any page has tables or multi-column layout."""
 
+class PdfDocument:
+    """A PDF file parsed once: detect() and extract_pages_markdown() give what
+    detect_pdf and extract_pages_markdown give for the file, without parsing
+    it again for each."""
+    page_count: int
+    def __init__(self, path: str) -> None: ...
+    def detect(self) -> PdfResult:
+        """Fast detection only — no text extraction."""
+        ...
+    def extract_pages_markdown(
+        self, pages: Optional[list[int]] = None
+    ) -> PagesExtractionResult:
+        """Per-page markdown, as extract_pages_markdown gives it."""
+        ...
+
 def process_pdf(path: str, pages: Optional[list[int]] = None) -> PdfResult:
     """Process a PDF: detect type, extract text, convert to Markdown."""
     ...
