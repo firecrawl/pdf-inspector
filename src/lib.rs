@@ -6860,16 +6860,54 @@ fn compute_layout_complexity_with_chart_regions(
     let font_stats = calculate_font_stats_from_items(items);
     let base_size = font_stats.most_common_size;
 
+    // Each page's items, rects, lines and column items, in document order,
+    // gathered in one pass instead of one per page.
+    let mut items_by_page: HashMap<u32, Vec<types::TextItem>> = HashMap::new();
+    for item in items {
+        items_by_page
+            .entry(item.page)
+            .or_default()
+            .push(item.clone());
+    }
+    let mut rects_by_page: HashMap<u32, Vec<types::PdfRect>> = HashMap::new();
+    for rect in rects {
+        rects_by_page
+            .entry(rect.page)
+            .or_default()
+            .push(rect.clone());
+    }
+    let mut lines_by_page: HashMap<u32, Vec<types::PdfLine>> = HashMap::new();
+    for line in lines {
+        lines_by_page
+            .entry(line.page)
+            .or_default()
+            .push(line.clone());
+    }
+    let mut column_items_by_page: HashMap<u32, Vec<types::TextItem>> = HashMap::new();
+    for item in column_items {
+        column_items_by_page
+            .entry(item.page)
+            .or_default()
+            .push(item.clone());
+    }
+    let no_items: Vec<types::TextItem> = Vec::new();
+
     // --- Tables: use rect-based → line-based → heuristic detectors per page,
     //     with side-by-side band splitting ---
-    let mut pages_with_tables: Vec<u32> = Vec::new();
-    for &page in &seen_pages {
-        let page_items: Vec<&types::TextItem> = items.iter().filter(|i| i.page == page).collect();
+    let has_table = |&page: &u32| -> bool {
+        let rects = rects_by_page
+            .get(&page)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let lines = lines_by_page
+            .get(&page)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
 
         // Check for side-by-side layout
-        let owned_items: Vec<types::TextItem> = page_items.iter().map(|i| (*i).clone()).collect();
-        let page_content_width = tables::content_width(&owned_items);
-        let bands = markdown::split_side_by_side(&owned_items);
+        let owned_items = items_by_page.get(&page).unwrap_or(&no_items);
+        let page_content_width = tables::content_width(owned_items);
+        let bands = markdown::split_side_by_side(owned_items);
         let chart_regions = page_chart_regions
             .get(&page)
             .map(Vec::as_slice)
@@ -6895,13 +6933,13 @@ fn compute_layout_complexity_with_chart_regions(
                 .collect();
 
             let band_rects: Vec<types::PdfRect> = if x_lo == f32::MIN {
-                rects.iter().filter(|r| r.page == page).cloned().collect()
+                rects.to_vec()
             } else {
                 markdown::filter_rects_to_band(rects, page, x_lo, x_hi)
             };
 
             let band_lines: Vec<types::PdfLine> = if x_lo == f32::MIN {
-                lines.iter().filter(|l| l.page == page).cloned().collect()
+                lines.to_vec()
             } else {
                 markdown::filter_lines_to_band(lines, page, x_lo, x_hi)
             };
@@ -6935,30 +6973,57 @@ fn compute_layout_complexity_with_chart_regions(
                 break;
             }
         }
-        if found_table {
-            pages_with_tables.push(page);
-        }
-    }
+        found_table
+    };
 
-    let mut pages_with_columns: Vec<u32> = Vec::new();
-    for &page in &seen_pages {
+    let has_columns = |&page: &u32, pages_with_tables: &[u32]| -> bool {
         let chart_regions = page_chart_regions
             .get(&page)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let page_column_items: Vec<types::TextItem> = column_items
+        let page_column_items: Vec<types::TextItem> = column_items_by_page
+            .get(&page)
+            .unwrap_or(&no_items)
             .iter()
-            .filter(|item| {
-                item.page == page && !markdown::item_is_in_chart_region(item, chart_regions)
-            })
+            .filter(|item| !markdown::item_is_in_chart_region(item, chart_regions))
             .cloned()
             .collect();
         let cols =
             extractor::detect_columns(&page_column_items, page, pages_with_tables.contains(&page));
-        if cols.len() >= 2 {
-            pages_with_columns.push(page);
-        }
-    }
+        cols.len() >= 2
+    };
+
+    // A page's tables and columns depend on no other page (its columns only on
+    // whether it has a table), so native builds judge the pages in parallel.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (pages_with_tables, pages_with_columns): (Vec<u32>, Vec<u32>) = {
+        use rayon::prelude::*;
+        let tables: Vec<u32> = seen_pages
+            .par_iter()
+            .copied()
+            .filter(|p| has_table(p))
+            .collect();
+        let columns = seen_pages
+            .par_iter()
+            .copied()
+            .filter(|p| has_columns(p, &tables))
+            .collect();
+        (tables, columns)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (pages_with_tables, pages_with_columns): (Vec<u32>, Vec<u32>) = {
+        let tables: Vec<u32> = seen_pages
+            .iter()
+            .copied()
+            .filter(|p| has_table(p))
+            .collect();
+        let columns = seen_pages
+            .iter()
+            .copied()
+            .filter(|p| has_columns(p, &tables))
+            .collect();
+        (tables, columns)
+    };
 
     let is_complex = !pages_with_tables.is_empty() || !pages_with_columns.is_empty();
 
