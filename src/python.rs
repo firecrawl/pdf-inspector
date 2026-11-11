@@ -1044,6 +1044,49 @@ impl PyPdfDocument {
             .map_err(to_py_err)?;
         Ok(to_py_pages_result(result))
     }
+
+    /// The items of the given pages (from 0), as bytes for
+    /// extract_pages_markdown_from_items(). Separate processes can each load
+    /// the file and extract some of its pages.
+    fn extract_page_items<'py>(
+        &self,
+        py: Python<'py>,
+        pages: Vec<u32>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+        let items = py
+            .allow_threads(|| crate::extract_page_items_loaded(&self.doc, &pages))
+            .map_err(to_py_err)?;
+        Ok(pyo3::types::PyBytes::new(py, &items))
+    }
+
+    /// extract_pages_markdown(), with the document's items taken from what
+    /// extract_page_items() gave for its pages, in page order, each page once,
+    /// instead of extracted here.
+    #[pyo3(signature = (items, pages=None))]
+    fn extract_pages_markdown_from_items(
+        &self,
+        py: Python<'_>,
+        items: Vec<pyo3::pybacked::PyBackedBytes>,
+        pages: Option<Vec<u32>>,
+    ) -> PyResult<PyPagesExtractionResult> {
+        let analyses = self
+            .analyses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let result = py
+            .allow_threads(|| {
+                crate::extract_pages_markdown_loaded_from_items_reusing(
+                    &self.doc,
+                    self.page_count,
+                    pages.as_deref(),
+                    analyses.as_deref(),
+                    &items,
+                )
+            })
+            .map_err(to_py_err)?;
+        Ok(to_py_pages_result(result))
+    }
 }
 
 /// Lightweight PDF classification — returns type, page count, and OCR pages.

@@ -12,6 +12,7 @@ pub(crate) mod geometry;
 mod layout;
 mod links;
 pub(crate) mod page_box;
+pub(crate) mod page_parts;
 mod reading_order;
 mod scripts;
 mod text_paint;
@@ -646,6 +647,28 @@ fn extract_positioned_text_impl(
     required_pages: Option<&HashSet<u32>>,
     frame: CoordinateFrame,
 ) -> Result<DocumentExtraction, PdfError> {
+    extract_positioned_text_impl_keeping_skipped(
+        doc,
+        font_cmaps,
+        page_filter,
+        options,
+        required_pages,
+        frame,
+        None,
+    )
+}
+
+/// [`extract_positioned_text_impl`], which also pushes each page it skips,
+/// with the page's error, onto `skipped`.
+fn extract_positioned_text_impl_keeping_skipped(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    page_filter: Option<&HashSet<u32>>,
+    options: TextExtractionOptions,
+    required_pages: Option<&HashSet<u32>>,
+    frame: CoordinateFrame,
+    mut skipped: Option<&mut Vec<(u32, PdfError)>>,
+) -> Result<DocumentExtraction, PdfError> {
     let pages = doc.get_pages();
     let mut all_items = Vec::new();
     let mut all_rects = Vec::new();
@@ -659,10 +682,6 @@ fn extract_positioned_text_impl(
     let mut page_rotations: PageRotations = HashMap::new();
     // Visible page box per extracted page, for the form-field shift below.
     let mut page_boxes: HashMap<u32, PageBox> = HashMap::new();
-
-    // Build page ObjectId → page number map for form field extraction
-    let page_id_to_num: HashMap<ObjectId, u32> =
-        pages.iter().map(|(num, &id)| (id, *num)).collect();
 
     let selected: Vec<(u32, ObjectId)> = pages
         .iter()
@@ -726,6 +745,9 @@ fn extract_positioned_text_impl(
                     "page {}: skipping context-only extraction error: {}",
                     page_num, error
                 );
+                if let Some(skipped) = skipped.as_mut() {
+                    skipped.push((*page_num, error));
+                }
                 continue;
             }
             Err(error) => return Err(error),
@@ -896,10 +918,40 @@ fn extract_positioned_text_impl(
         all_items.extend(links);
     }
 
-    // Extract AcroForm field values. Widgets on a turned page turn with it,
-    // like links, so positional consumers keep them on the text they cover;
-    // in the visible-box frame they take the page's (turned) shift as well.
-    let form_items: Vec<TextItem> = extract_form_fields(doc, &page_id_to_num)
+    all_items.extend(form_field_items(
+        doc,
+        &pages,
+        page_filter,
+        &page_rotations,
+        frame,
+        &page_boxes,
+    ));
+
+    Ok((
+        (all_items, all_rects, all_lines),
+        page_thresholds,
+        gid_encoded_pages,
+        page_rotations,
+        cmap_coverage,
+    ))
+}
+
+/// The document's AcroForm field values on the pages of `page_filter`.
+/// Widgets on a turned page turn with it, like links, so positional consumers
+/// keep them on the text they cover; in the visible-box frame they take the
+/// page's (turned) shift as well.
+fn form_field_items(
+    doc: &Document,
+    pages: &std::collections::BTreeMap<u32, ObjectId>,
+    page_filter: Option<&HashSet<u32>>,
+    page_rotations: &PageRotations,
+    frame: CoordinateFrame,
+    page_boxes: &HashMap<u32, PageBox>,
+) -> Vec<TextItem> {
+    // Page ObjectId → page number, for form field extraction
+    let page_id_to_num: HashMap<ObjectId, u32> =
+        pages.iter().map(|(num, &id)| (id, *num)).collect();
+    extract_form_fields(doc, &page_id_to_num)
         .into_iter()
         .filter(|item| page_filter.is_none_or(|filter| filter.contains(&item.page)))
         .map(|mut item| {
@@ -919,16 +971,7 @@ fn extract_positioned_text_impl(
             }
             item
         })
-        .collect();
-    all_items.extend(form_items);
-
-    Ok((
-        (all_items, all_rects, all_lines),
-        page_thresholds,
-        gid_encoded_pages,
-        page_rotations,
-        cmap_coverage,
-    ))
+        .collect()
 }
 
 fn suppress_table_underlines(

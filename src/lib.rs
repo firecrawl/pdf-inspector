@@ -433,6 +433,68 @@ pub(crate) fn extract_pages_markdown_loaded_reusing(
     .map(|extraction| extraction.result)
 }
 
+/// The items of some of a loaded document's pages (from 0), as bytes for
+/// [`extract_pages_markdown_loaded_from_items`]. Extracting a document's
+/// items is most of its Markdown's time and each page's depend on no other
+/// page, so separate processes can each extract some of the pages.
+pub fn extract_page_items_loaded(doc: &Document, pages: &[u32]) -> Result<Vec<u8>, PdfError> {
+    let font_cmaps = FontCMaps::from_doc(doc);
+    let pages: HashSet<u32> = pages
+        .iter()
+        .filter_map(|page| page.checked_add(1))
+        .collect();
+    Ok(extractor::page_parts::extract_pages(doc, &font_cmaps, &pages)?.to_bytes())
+}
+
+/// [`extract_pages_markdown_loaded`], taking the document's items from
+/// `items` instead of extracting them: what [`extract_page_items_loaded`]
+/// gave for its pages, in page order, each page once. The document-wide
+/// analysis and each page's Markdown are made here.
+pub fn extract_pages_markdown_loaded_from_items(
+    doc: &Document,
+    page_count: u32,
+    pages: Option<&[u32]>,
+    items: &[impl AsRef<[u8]>],
+) -> Result<PagesExtractionResult, PdfError> {
+    extract_pages_markdown_loaded_from_items_reusing(doc, page_count, pages, None, items)
+}
+
+/// [`extract_pages_markdown_loaded_from_items`], taking each page's OCR
+/// signals from detection's `analyses` as
+/// [`extract_pages_markdown_loaded_reusing`] does.
+pub(crate) fn extract_pages_markdown_loaded_from_items_reusing(
+    doc: &Document,
+    page_count: u32,
+    pages: Option<&[u32]>,
+    analyses: Option<&HashMap<u32, detector::PageAnalysis>>,
+    items: &[impl AsRef<[u8]>],
+) -> Result<PagesExtractionResult, PdfError> {
+    let parts = items
+        .iter()
+        .map(|bytes| extractor::page_parts::PagesExtraction::from_bytes(bytes.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Without `pages` every page is asked for, so any page's failure counts.
+    let required_pages: HashSet<u32> = match pages {
+        Some(pages) => pages
+            .iter()
+            .filter_map(|page| page.checked_add(1))
+            .collect(),
+        None => doc.get_pages().into_keys().collect(),
+    };
+    let extraction = extractor::page_parts::document_extraction(doc, parts, &required_pages)?;
+    pages_markdown_from_extraction(
+        doc,
+        page_count,
+        pages,
+        &MarkdownOptions::default(),
+        false,
+        false,
+        analyses,
+        extraction,
+    )
+    .map(|extraction| extraction.result)
+}
+
 /// Process a PDF from a memory buffer with full extraction.
 pub fn process_pdf_mem(buffer: &[u8]) -> Result<PdfProcessResult, PdfError> {
     process_pdf_mem_with_options(buffer, PdfOptions::new())
@@ -759,16 +821,38 @@ fn extract_pages_markdown_from_doc(
             .filter_map(|page| page.checked_add(1))
             .collect()
     });
+    let extraction = if let Some(required_pages) = required_pages.as_ref() {
+        extractor::extract_positioned_text_for_document_analysis(doc, &font_cmaps, required_pages)?
+    } else {
+        extractor::extract_positioned_text_from_doc(doc, &font_cmaps, None)?
+    };
+    pages_markdown_from_extraction(
+        doc,
+        page_count,
+        pages,
+        markdown_options,
+        strip_repeated_headers_footers,
+        preserve_ocr_candidates,
+        analyses,
+        extraction,
+    )
+}
+
+/// What [`extract_pages_markdown_from_doc`] makes of the document's
+/// `extraction`: the document-wide analysis, then each page's Markdown.
+#[allow(clippy::too_many_arguments)]
+fn pages_markdown_from_extraction(
+    doc: &Document,
+    page_count: u32,
+    pages: Option<&[u32]>,
+    markdown_options: &MarkdownOptions,
+    strip_repeated_headers_footers: bool,
+    preserve_ocr_candidates: bool,
+    analyses: Option<&HashMap<u32, detector::PageAnalysis>>,
+    extraction: extractor::DocumentExtraction,
+) -> Result<InternalPagesExtraction, PdfError> {
     let ((all_items, all_rects, all_lines), page_thresholds, gid_pages, _page_rotations, _) =
-        if let Some(required_pages) = required_pages.as_ref() {
-            extractor::extract_positioned_text_for_document_analysis(
-                doc,
-                &font_cmaps,
-                required_pages,
-            )?
-        } else {
-            extractor::extract_positioned_text_from_doc(doc, &font_cmaps, None)?
-        };
+        extraction;
     let text_quality = analyze_text_quality(&all_items);
 
     // Resolve page numbers with full-document context before partitioning.
@@ -7382,6 +7466,175 @@ mod tests {
             .map(|page| page.page + 1)
             .collect();
         assert_eq!(needing, vec![3]);
+    }
+
+    /// The items of `path`'s pages, `size` pages at a time, each range from
+    /// its own load of the file as a separate process would extract it.
+    fn items_by_range(path: &std::path::Path, page_count: u32, size: u32) -> Vec<Vec<u8>> {
+        (0..page_count)
+            .step_by(size as usize)
+            .map(|start| {
+                let (doc, _) = load_pdf(path).unwrap();
+                let pages: Vec<u32> = (start..(start + size).min(page_count)).collect();
+                extract_page_items_loaded(&doc, &pages).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn markdown_from_items_extracted_by_page_range_equals_markdown_of_the_whole_document() {
+        let mut paths: Vec<_> = std::fs::read_dir("tests/fixtures")
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "pdf"))
+            .collect();
+        paths.sort();
+        let mut compared = 0;
+        let mut split = 0;
+        for path in &paths {
+            // An encrypted fixture does not load without its password, and the
+            // two of hundreds of pages take too long page by page.
+            let Ok((doc, page_count)) = load_pdf(path) else {
+                continue;
+            };
+            if page_count > 10 {
+                continue;
+            }
+            let by_page = items_by_range(path, page_count, 1);
+            let whole = extract_pages_markdown_loaded(&doc, page_count, None);
+            let joined = extract_pages_markdown_loaded_from_items_reusing(
+                &doc, page_count, None, None, &by_page,
+            );
+            assert_eq!(
+                format!("{joined:?}"),
+                format!("{whole:?}"),
+                "{} page by page",
+                path.display()
+            );
+            compared += 1;
+            if page_count == 1 {
+                continue;
+            }
+            split += 1;
+
+            let by_three = items_by_range(path, page_count, 3);
+            let joined = extract_pages_markdown_loaded_from_items_reusing(
+                &doc, page_count, None, None, &by_three,
+            );
+            assert_eq!(
+                format!("{joined:?}"),
+                format!("{whole:?}"),
+                "{} three pages at a time",
+                path.display()
+            );
+
+            // Some of the pages asked for, their OCR signals from detection.
+            let (_, analyses) = detect_loaded_keeping_analyses(&doc, page_count).unwrap();
+            let odd: Vec<u32> = (0..page_count).filter(|page| page % 2 == 1).collect();
+            let whole = extract_pages_markdown_loaded_reusing(
+                &doc,
+                page_count,
+                Some(&odd),
+                Some(&analyses),
+            );
+            let joined = extract_pages_markdown_loaded_from_items_reusing(
+                &doc,
+                page_count,
+                Some(&odd),
+                Some(&analyses),
+                &by_three,
+            );
+            assert_eq!(
+                format!("{joined:?}"),
+                format!("{whole:?}"),
+                "{} three pages at a time, its odd pages asked for",
+                path.display()
+            );
+        }
+        assert!(compared >= 30, "only {compared} fixtures loaded");
+        assert!(split >= 8, "only {split} fixtures have more than one page");
+    }
+
+    /// Two pages; the second's content stream opens an inline image and ends.
+    fn pdf_whose_second_page_fails() -> Document {
+        use lopdf::{dictionary, Object, Stream};
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let kids: Vec<Object> = [
+            "BT /F1 12 Tf 72 700 Td (Text on the first page) Tj ET",
+            "BI ",
+        ]
+        .into_iter()
+        .map(|content| {
+            let contents = doc.add_object(Stream::new(dictionary! {}, content.into()));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "Contents" => contents,
+            })
+            .into()
+        })
+        .collect();
+        doc.objects.insert(
+            pages_id,
+            dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }.into(),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        doc
+    }
+
+    #[test]
+    fn a_failed_page_fails_markdown_from_items_only_when_it_is_asked_for() {
+        let doc = pdf_whose_second_page_fails();
+        let items = vec![
+            extract_page_items_loaded(&doc, &[0]).unwrap(),
+            extract_page_items_loaded(&doc, &[1]).unwrap(),
+        ];
+        for pages in [Some(&[0][..]), Some(&[1][..]), Some(&[0, 1][..]), None] {
+            let whole = extract_pages_markdown_loaded(&doc, 2, pages).map_err(|e| e.to_string());
+            let joined =
+                extract_pages_markdown_loaded_from_items_reusing(&doc, 2, pages, None, &items)
+                    .map_err(|e| e.to_string());
+            assert_eq!(
+                format!("{joined:?}"),
+                format!("{whole:?}"),
+                "pages {pages:?}"
+            );
+            assert_eq!(whole.is_ok(), pages == Some(&[0][..]), "pages {pages:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_from_items_refuses_items_that_are_not_each_page_once_in_order() {
+        let path = std::path::Path::new("tests/fixtures/firecrawl_docs_tagged.pdf");
+        let (doc, page_count) = load_pdf(path).unwrap();
+        let items = items_by_range(path, page_count, 1);
+        assert!(items.len() > 2);
+        let from = |items: &[Vec<u8>]| {
+            extract_pages_markdown_loaded_from_items_reusing(&doc, page_count, None, None, items)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(from(&items), Ok(()));
+
+        let missing = &items[..items.len() - 1];
+        let twice = [items.clone(), vec![items[0].clone()]].concat();
+        let mut swapped = items.clone();
+        swapped.swap(0, 1);
+        for wrong in [missing, &twice, &swapped] {
+            let error = from(wrong).unwrap_err();
+            assert!(error.contains("each page of the document once"), "{error}");
+        }
+
+        let mut cut = items.clone();
+        cut[0].pop();
+        assert!(from(&cut).unwrap_err().contains("malformed page items"));
     }
 
     #[test]
