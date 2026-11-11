@@ -218,6 +218,17 @@ pub(crate) fn detect_from_document(
     page_count: u32,
     config: &DetectionConfig,
 ) -> Result<PdfTypeResult, PdfError> {
+    detect_from_document_keeping_analyses(doc, page_count, config).map(|(result, _)| result)
+}
+
+/// [`detect_from_document`], and the [`analyze_page_content`] of each page
+/// (1-indexed) it analyzed, for extraction to reuse instead of analyzing the
+/// page again.
+pub(crate) fn detect_from_document_keeping_analyses(
+    doc: &Document,
+    page_count: u32,
+    config: &DetectionConfig,
+) -> Result<(PdfTypeResult, HashMap<u32, PageAnalysis>), PdfError> {
     let pages = doc.get_pages();
     let total_pages = pages.len() as u32;
 
@@ -512,6 +523,8 @@ pub(crate) fn detect_from_document(
     }
     // Check uncached pages too (when not all pages were sampled).
     // Use analyze_page_content to get usage-based font checks (P1 + P2 fix).
+    // The pages that stay unflagged are kept apart, for extraction only.
+    let mut unflagged: HashMap<u32, PageAnalysis> = HashMap::new();
     if pages_needing_ocr.len() < total_pages as usize {
         let unchecked: Vec<u32> = (1..=total_pages)
             .filter(|page_num| {
@@ -529,6 +542,8 @@ pub(crate) fn detect_from_document(
                     // Cache so the reason pass reports suspected_garbled_text
                     // rather than defaulting to "scanned".
                     analysis_cache.insert(page_num, analysis);
+                } else {
+                    unflagged.insert(page_num, analysis);
                 }
             }
         }
@@ -588,24 +603,28 @@ pub(crate) fn detect_from_document(
         mod_date,
     } = read_document_info(doc);
 
-    Ok(PdfTypeResult {
-        pdf_type,
-        page_count,
-        pages_sampled,
-        pages_with_text,
-        confidence,
-        title,
-        author,
-        subject,
-        keywords,
-        creator,
-        producer,
-        creation_date,
-        mod_date,
-        ocr_recommended,
-        pages_needing_ocr,
-        ocr_reasons_by_page,
-    })
+    analysis_cache.extend(unflagged);
+    Ok((
+        PdfTypeResult {
+            pdf_type,
+            page_count,
+            pages_sampled,
+            pages_with_text,
+            confidence,
+            title,
+            author,
+            subject,
+            keywords,
+            creator,
+            producer,
+            creation_date,
+            mod_date,
+            ocr_recommended,
+            pages_needing_ocr,
+            ocr_reasons_by_page,
+        },
+        analysis_cache,
+    ))
 }
 
 /// Distribute `n` page indices evenly across `total` pages (1-indexed).
@@ -645,7 +664,7 @@ fn distribute_pages(n: u32, total: u32) -> Vec<u32> {
 
 /// Page content analysis result
 #[derive(Clone, Default)]
-struct PageAnalysis {
+pub(crate) struct PageAnalysis {
     text_operator_count: u32,
     /// Text-showing operators the page executes: in its own content and in
     /// the Form XObjects that content invokes, each once — unlike
@@ -2298,8 +2317,11 @@ pub(crate) fn analyze_page_images(doc: &Document, page_id: ObjectId) -> (bool, u
 /// the same gates classification needs elsewhere instead of treating the
 /// raw signals alone as sufficient — see #227/#231.
 pub(crate) fn page_ocr_signals(doc: &Document, page_id: ObjectId) -> PageOcrSignals {
-    let analysis = analyze_page_content(doc, page_id);
+    ocr_signals_of(&analyze_page_content(doc, page_id))
+}
 
+/// [`page_ocr_signals`] from the page's [`analyze_page_content`].
+pub(crate) fn ocr_signals_of(analysis: &PageAnalysis) -> PageOcrSignals {
     let needs_ocr_for_template_image = if !analysis.has_template_image {
         false
     } else {

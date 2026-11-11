@@ -384,8 +384,23 @@ pub fn load_pdf<P: AsRef<Path>>(path: P) -> Result<(Document, u32), PdfError> {
 
 /// [`detect_pdf`] on a document from [`load_pdf`].
 pub fn detect_loaded(doc: &Document, page_count: u32) -> Result<PdfProcessResult, PdfError> {
+    detect_loaded_keeping_analyses(doc, page_count).map(|(result, _)| result)
+}
+
+/// [`detect_loaded`], and the content analysis of each page (1-indexed) it
+/// made, for [`extract_pages_markdown_loaded_reusing`] to reuse.
+pub(crate) fn detect_loaded_keeping_analyses(
+    doc: &Document,
+    page_count: u32,
+) -> Result<(PdfProcessResult, HashMap<u32, detector::PageAnalysis>), PdfError> {
     let start = ProcessingTimer::start();
-    process_document(doc, page_count, PdfOptions::detect_only(), start)
+    let options = PdfOptions::detect_only();
+    let (detection, analyses) =
+        detector::detect_from_document_keeping_analyses(doc, page_count, &options.detection)?;
+    Ok((
+        process_detected(doc, page_count, options, start, detection)?,
+        analyses,
+    ))
 }
 
 /// [`extract_pages_markdown`] on a document from [`load_pdf`].
@@ -394,6 +409,18 @@ pub fn extract_pages_markdown_loaded(
     page_count: u32,
     pages: Option<&[u32]>,
 ) -> Result<PagesExtractionResult, PdfError> {
+    extract_pages_markdown_loaded_reusing(doc, page_count, pages, None)
+}
+
+/// [`extract_pages_markdown_loaded`], taking each page's OCR signals from the
+/// analyses [`detect_loaded_keeping_analyses`] made of the same document
+/// instead of analyzing those pages again.
+pub(crate) fn extract_pages_markdown_loaded_reusing(
+    doc: &Document,
+    page_count: u32,
+    pages: Option<&[u32]>,
+    analyses: Option<&HashMap<u32, detector::PageAnalysis>>,
+) -> Result<PagesExtractionResult, PdfError> {
     extract_pages_markdown_from_doc(
         doc,
         page_count,
@@ -401,6 +428,7 @@ pub fn extract_pages_markdown_loaded(
         &MarkdownOptions::default(),
         false,
         false,
+        analyses,
     )
     .map(|extraction| extraction.result)
 }
@@ -683,6 +711,7 @@ fn extract_pages_markdown_mem_impl(
         markdown_options,
         strip_repeated_headers_footers,
         preserve_ocr_candidates,
+        None,
     )?;
     // A renderer reading the original bytes would clip a repaired form
     // to nothing, so the OCR pipeline renders the repaired document.
@@ -708,7 +737,8 @@ fn extract_pages_markdown_mem_impl(
 }
 
 /// [`extract_pages_markdown_mem_impl`] on a document already loaded, without
-/// the copy of a repaired document for rendering.
+/// the copy of a repaired document for rendering. A page in `analyses`
+/// (1-indexed, from detection of this document) is not analyzed again.
 fn extract_pages_markdown_from_doc(
     doc: &Document,
     page_count: u32,
@@ -716,6 +746,7 @@ fn extract_pages_markdown_from_doc(
     markdown_options: &MarkdownOptions,
     strip_repeated_headers_footers: bool,
     preserve_ocr_candidates: bool,
+    analyses: Option<&HashMap<u32, detector::PageAnalysis>>,
 ) -> Result<InternalPagesExtraction, PdfError> {
     let font_cmaps = FontCMaps::from_doc(doc);
 
@@ -780,9 +811,14 @@ fn extract_pages_markdown_from_doc(
     // Each page's OCR signals rescan its content stream and depend on no other
     // page, so native builds compute them in parallel before the loop.
     let page_signal = |&page_0idx: &u32| {
-        lopdf_pages
-            .get(&(page_0idx + 1))
-            .map(|&page_id| (page_0idx + 1, detector::page_ocr_signals(doc, page_id)))
+        let page_1idx = page_0idx + 1;
+        lopdf_pages.get(&page_1idx).map(|&page_id| {
+            let signals = match analyses.and_then(|analyses| analyses.get(&page_1idx)) {
+                Some(analysis) => detector::ocr_signals_of(analysis),
+                None => detector::page_ocr_signals(doc, page_id),
+            };
+            (page_1idx, signals)
+        })
     };
     #[cfg(not(target_arch = "wasm32"))]
     let ocr_signals: HashMap<u32, detector::PageOcrSignals> = {
@@ -4700,6 +4736,17 @@ fn process_document(
 ) -> Result<PdfProcessResult, PdfError> {
     // Step 1 — Detection (cheap: scans content streams for text operators)
     let detection = detector::detect_from_document(doc, page_count, &options.detection)?;
+    process_detected(doc, page_count, options, start, detection)
+}
+
+/// [`process_document`] past its detection.
+fn process_detected(
+    doc: &Document,
+    page_count: u32,
+    options: PdfOptions,
+    start: ProcessingTimer,
+    detection: detector::PdfTypeResult,
+) -> Result<PdfProcessResult, PdfError> {
     let pdf_type = detection.pdf_type;
     let pages_needing_ocr = detection.pages_needing_ocr;
     let title = detection.title;
@@ -7296,6 +7343,46 @@ pub(crate) fn validate_pdf_file<P: AsRef<Path>>(path: P) -> Result<(), PdfError>
 mod tests {
     use super::*;
     use crate::types::ItemType;
+
+    #[test]
+    fn extraction_reusing_detection_analyses_equals_extraction_alone() {
+        for path in [
+            "tests/fixtures/firecrawl_docs_tagged.pdf",
+            "tests/fixtures/scan_with_native_header_text.pdf",
+        ] {
+            let (doc, page_count) = load_pdf(path).unwrap();
+            let (_, analyses) = detect_loaded_keeping_analyses(&doc, page_count).unwrap();
+            assert_eq!(analyses.len() as u32, page_count, "{path}");
+
+            let reused =
+                extract_pages_markdown_loaded_reusing(&doc, page_count, None, Some(&analyses))
+                    .unwrap();
+            let alone = extract_pages_markdown_loaded(&doc, page_count, None).unwrap();
+            assert_eq!(format!("{reused:?}"), format!("{alone:?}"), "{path}");
+        }
+    }
+
+    #[test]
+    fn extraction_takes_each_pages_ocr_signals_from_that_pages_analysis() {
+        // Outlined text needs OCR: with that page's analysis given for page 3
+        // of a text document, page 3 and no other needs OCR.
+        let (outlined, outlined_pages) =
+            load_pdf("tests/fixtures/vector_outlined_text_with_caption.pdf").unwrap();
+        let (_, outlined) = detect_loaded_keeping_analyses(&outlined, outlined_pages).unwrap();
+        let (doc, page_count) = load_pdf("tests/fixtures/firecrawl_docs_tagged.pdf").unwrap();
+        let (_, mut analyses) = detect_loaded_keeping_analyses(&doc, page_count).unwrap();
+        analyses.insert(3, outlined[&1].clone());
+
+        let result =
+            extract_pages_markdown_loaded_reusing(&doc, page_count, None, Some(&analyses)).unwrap();
+        let needing: Vec<u32> = result
+            .pages
+            .iter()
+            .filter(|page| page.needs_ocr)
+            .map(|page| page.page + 1)
+            .collect();
+        assert_eq!(needing, vec![3]);
+    }
 
     #[test]
     fn missing_file_error_names_the_path() {

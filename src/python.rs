@@ -984,13 +984,17 @@ fn detect_pdf_bytes(py: Python<'_>, data: &[u8]) -> PyResult<PyPdfResult> {
 
 /// A PDF file parsed once: detect() and extract_pages_markdown() give what
 /// detect_pdf and extract_pages_markdown give for the file, without parsing
-/// it again for each.
+/// it again for each. extract_pages_markdown() also reuses the analysis of
+/// each page's content that detect() made, instead of making it again.
 #[pyclass(name = "PdfDocument")]
 pub struct PyPdfDocument {
     doc: lopdf::Document,
     #[pyo3(get)]
     page_count: u32,
+    analyses: std::sync::Mutex<Option<PageAnalyses>>,
 }
+
+type PageAnalyses = std::sync::Arc<std::collections::HashMap<u32, crate::detector::PageAnalysis>>;
 
 #[pymethods]
 impl PyPdfDocument {
@@ -999,14 +1003,20 @@ impl PyPdfDocument {
         let (doc, page_count) = py
             .allow_threads(|| crate::load_pdf(path))
             .map_err(to_py_err)?;
-        Ok(Self { doc, page_count })
+        Ok(Self {
+            doc,
+            page_count,
+            analyses: std::sync::Mutex::new(None),
+        })
     }
 
     /// Fast detection only — no text extraction or markdown.
     fn detect(&self, py: Python<'_>) -> PyResult<PyPdfResult> {
-        let result = py
-            .allow_threads(|| crate::detect_loaded(&self.doc, self.page_count))
+        let (result, analyses) = py
+            .allow_threads(|| crate::detect_loaded_keeping_analyses(&self.doc, self.page_count))
             .map_err(to_py_err)?;
+        *self.analyses.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::sync::Arc::new(analyses));
         Ok(to_py_result(result))
     }
 
@@ -1017,9 +1027,19 @@ impl PyPdfDocument {
         py: Python<'_>,
         pages: Option<Vec<u32>>,
     ) -> PyResult<PyPagesExtractionResult> {
+        let analyses = self
+            .analyses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let result = py
             .allow_threads(|| {
-                crate::extract_pages_markdown_loaded(&self.doc, self.page_count, pages.as_deref())
+                crate::extract_pages_markdown_loaded_reusing(
+                    &self.doc,
+                    self.page_count,
+                    pages.as_deref(),
+                    analyses.as_deref(),
+                )
             })
             .map_err(to_py_err)?;
         Ok(to_py_pages_result(result))
