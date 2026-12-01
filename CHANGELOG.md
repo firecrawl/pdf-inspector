@@ -7,10 +7,14 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
-## [Unreleased]
+## Unreleased
 
 ### Fixed
 
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte.
 - Arabic and Hebrew headings no longer come out with `<sup>` markers such as
   `## مادة الأولى:())<sup>ال</sup>`. Small Arabic or Hebrew letters and
   bracket pieces, including a bracketed number such as `(1)` or `(١)`, that touch a larger Arabic or Hebrew item are now part
