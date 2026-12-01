@@ -7,10 +7,14 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
-## [Unreleased]
+## Unreleased
 
 ### Fixed
 
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte.
 - Justified text drawn with a stretched text matrix (for example
   `[14.98 0 0 14 ...]` for a 14 pt line, as InDesign writes it) keeps its
   real font size instead of the wider axis, so runs of short body lines no
