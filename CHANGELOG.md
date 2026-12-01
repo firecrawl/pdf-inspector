@@ -7,10 +7,14 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
-## [Unreleased]
+## Unreleased
 
 ### Fixed
 
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte.
 - A digit that a font's ToUnicode map writes as another character now
   reads as the digit when the map is a complete table of ten `bfchar`
   entries for `0` to `9` in order and exactly one entry reads as a
