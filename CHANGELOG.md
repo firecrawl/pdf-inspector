@@ -15,6 +15,11 @@ version and date. Earlier releases are described in their
   strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
   text instead of its raw bytes with a NUL before every ASCII letter and
   U+FFFD for the mark and each non-ASCII byte.
+- Justified text drawn with a stretched text matrix (for example
+  `[14.98 0 0 14 ...]` for a 14 pt line, as InDesign writes it) keeps its
+  real font size instead of the wider axis, so runs of short body lines no
+  longer come out as stray `##` headings. The Saudi Personal Data
+  Protection Law PDF drops from 24 to 14 `##` lines.
 
 ## [1.27.1] - 2026-11-24
 
