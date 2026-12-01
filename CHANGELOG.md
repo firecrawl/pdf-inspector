@@ -15,6 +15,11 @@ version and date. Earlier releases are described in their
   strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
   text instead of its raw bytes with a NUL before every ASCII letter and
   U+FFFD for the mark and each non-ASCII byte.
+- A `%` byte inside inline image data (`BI ... ID <data> EI`) is no
+  longer stripped as a comment. One such byte in an uncompressed inline
+  image removed part of the image and failed the whole document with
+  `couldn't parse input`.
+  ([#675](https://github.com/firecrawl/pdf-inspector/pull/675))
 
 ## [1.27.1] - 2026-11-24
 
