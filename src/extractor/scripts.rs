@@ -486,7 +486,10 @@ fn apply_script_runs(mut items: Vec<TextItem>, runs: &[ScriptRun]) -> Vec<TextIt
             anchor.legacy_symbol_rewrite |= legacy_symbol_rewrite;
             let anchor_right = item_right(anchor);
             if run.anchor_on_left {
-                anchor.text.push_str(&mapped);
+                // The fragment sits to the anchor's right but is still a
+                // reading-order prefix ("ال" before "مادة"): fuse in reading
+                // order, not in x order.
+                anchor.text = mapped + &anchor.text;
                 anchor.width = anchor_right.max(run_right) - anchor.x;
             } else {
                 anchor.text = mapped + &anchor.text;
@@ -974,6 +977,18 @@ mod tests {
         let items = vec![
             make_item_fs("ال", 88.0, 504.0, 12.0, 7.0),
             make_item_fs("مادة", 100.0, 500.0, 40.0, 14.0),
+        ];
+        let merged = merge_subscript_items(items);
+        assert_eq!(texts(&merged), vec!["المادة"]);
+    }
+
+    #[test]
+    fn rtl_fragment_on_right_is_prepended_in_reading_order() {
+        // Fragment's glyphs sit to the anchor's right (anchor_on_left) but it
+        // is still a reading-order prefix: fuse as "المادة", not "مادةال".
+        let items = vec![
+            make_item_fs("مادة", 100.0, 500.0, 40.0, 14.0),
+            make_item_fs("ال", 140.0, 504.0, 12.0, 7.0),
         ];
         let merged = merge_subscript_items(items);
         assert_eq!(texts(&merged), vec!["المادة"]);
