@@ -7,6 +7,51 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## Unreleased
+
+### Fixed
+
+- A character painted in Symbol, Wingdings or ZapfDingbats is read through
+  that font's own repertoire instead of by its byte value. Word writes such
+  a font's byte `0xNN` as U+F0NN, both in the font's ToUnicode map and in
+  its embedded program, and the private-use code was mapped to U+00NN
+  whatever the font was: `≥` read as `³`, `≤` as `£`, `µ` as `m`, `α` as
+  `∀`, `×` as `´`, Wingdings `➔` as `à` and Wingdings `➢` as `Ø`. Symbol
+  and ZapfDingbats use the built-in encodings the crate already carried;
+  Wingdings uses a new table. The reading is the same through
+  `extract_text_with_positions`, the Markdown conversion and
+  `extract_text_in_regions_mem`, and the same for a simple font as for a
+  Type0 one.
+- A symbol font whose ToUnicode map holds fewer than ten entries keeps that
+  map when the entries are its own private-use codes, where the embedded
+  program's glyph names took precedence. Word's subsets are renamed by
+  position (`s001`, `s023`, `s053`), so those names read `≥` as `!` and
+  `µ` as `#`. A subset that carries real glyph names (`greaterequal`,
+  `plusminus`) is unaffected.
+- A private-use code with no glyph in the font's repertoire, and every code
+  from U+F000 to U+F01F, stays the private-use code it was. U+F09F used to
+  be rewritten to U+009F, a C1 control.
+
+### Changed
+
+- `TextItem::legacy_symbol_rewrite` (Node: `legacySymbolRewrite`) marks the
+  font-blind fallback alone. It is no longer set when a known symbol
+  family's own encoding table resolved the private-use code, because that
+  reading is not a guess. It is still set, with today's values, for a font
+  whose repertoire is unknown.
+- The four codes the fallback aliased regardless of the font — `0xA1`,
+  `0xA7` and `0xB7` to a bullet, `0xFC` to a check mark — now follow the
+  font. In Symbol that makes `0xA1` `ϒ` and `0xA7` `♣`, their values in
+  Adobe's Symbol encoding, and leaves `0xFC` as a private-use code, since
+  Adobe's Symbol has a brace piece there and no check mark; in Wingdings
+  `0xFC` is the check mark and `0xA7` the small square Word's bulleted
+  lists use there. Symbol's `0xB7`, the bullet of a Word bulleted list, is
+  unchanged.
+- A `uniF0XX` glyph name resolves to U+F0XX, the code point it spells,
+  where the low byte was taken as U+00XX. Fonts whose repertoire is known
+  are decoded from it as above; for any other font the final text is
+  unchanged.
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.

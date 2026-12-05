@@ -442,6 +442,18 @@ pub struct TextItem {
     /// the rewritten value must not be assumed to be an authoritative
     /// Unicode alias. Merged items retain evidence from every contributing run;
     /// later text splits conservatively retain their source run's evidence.
+    ///
+    /// The flag marks the *font-blind* fallback alone. When the show
+    /// operator's font is one of the symbol families whose repertoire is
+    /// known (Symbol, ZapfDingbats, Wingdings), a private-use code is read
+    /// through that family's own encoding table and the flag stays `false`:
+    /// the character is then as authoritative as any other decoded through
+    /// a built-in encoding, even though the text differs from the raw
+    /// private code. `false` therefore means either that no private-use
+    /// code was seen or that one was resolved against a known repertoire;
+    /// `true` means the code came from a font whose repertoire is unknown
+    /// and was mapped by position (U+F0xx read as U+00xx, with a handful
+    /// of bullet and check aliases), which is a guess.
     pub legacy_symbol_rewrite: bool,
     /// Font size
     pub font_size: f32,

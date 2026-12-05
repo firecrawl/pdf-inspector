@@ -198,7 +198,11 @@ pub struct TextItem {
     pub font_tag: String,
     /// Present only when legacy private-use symbol cleanup changed a source
     /// character. This is decoding provenance, not a request to run OCR.
-    /// Merged items retain evidence from all contributing runs.
+    /// Merged items retain evidence from all contributing runs. Absent when
+    /// the font was one of the known symbol families (Symbol, ZapfDingbats,
+    /// Wingdings) and the private-use code was read through that family's
+    /// own encoding table: that reading is not a guess, so it is not
+    /// flagged.
     pub legacy_symbol_rewrite: Option<bool>,
     pub font_size: f64,
     pub page: u32,

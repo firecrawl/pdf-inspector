@@ -4573,12 +4573,12 @@ pub fn glyph_to_char(name: &str) -> Option<char> {
     // boundary and `&name[3..7]` would panic.
     if let Some(hex) = name.strip_prefix("uni").and_then(|rest| rest.get(..4)) {
         if let Ok(code) = u32::from_str_radix(hex, 16) {
-            // Strip PUA F000 offset: uniF0XX → U+00XX (Windows Symbol encoding convention)
-            let code = if (0xF000..=0xF0FF).contains(&code) {
-                code - 0xF000
-            } else {
-                code
-            };
+            // A uniF0XX name is kept as the private code point it spells.
+            // Under the Windows symbol-font convention it stands for the
+            // font's own code XX, which only the font's repertoire can read
+            // (`extractor::fonts::clean_symbol_pua`); resolving it here,
+            // where the font is unknown, is what made Symbol's 0xB3 a
+            // superscript three instead of "greater-than or equal to".
             return char::from_u32(code);
         }
     }
@@ -4624,12 +4624,8 @@ pub fn glyph_name_to_string(name: &str) -> Option<String> {
             .chunks(4)
             .map(|group| {
                 let code = u32::from_str_radix(std::str::from_utf8(group).ok()?, 16).ok()?;
-                // Windows Symbol convention: uniF0XX stands for code XX.
-                let code = if (0xF000..=0xF0FF).contains(&code) {
-                    code - 0xF000
-                } else {
-                    code
-                };
+                // A uniF0XX name keeps its private code point; see
+                // `glyph_to_char` for why it is not resolved here.
                 char::from_u32(code)
             })
             .collect();
@@ -4683,8 +4679,13 @@ mod tests {
     fn uni_sequences_and_plain_ligature_names_are_read() {
         assert_eq!(glyph_name_to_string("uni00660069").as_deref(), Some("fi"));
         assert_eq!(glyph_name_to_string("uni03B1").as_deref(), Some("\u{03B1}"));
-        assert_eq!(glyph_name_to_string("uniF041").as_deref(), Some("A"));
-        assert_eq!(glyph_name_to_string("uniF041F042").as_deref(), Some("AB"));
+        // A uniF0XX name keeps its private code point: it names the
+        // font's own code, which only the font's repertoire reads.
+        assert_eq!(glyph_name_to_string("uniF041").as_deref(), Some("\u{F041}"));
+        assert_eq!(
+            glyph_name_to_string("uniF041F042").as_deref(),
+            Some("\u{F041}\u{F042}")
+        );
         assert_eq!(glyph_name_to_string("u1F600").as_deref(), Some("\u{1F600}"));
         assert_eq!(glyph_name_to_string("fi").as_deref(), Some("\u{FB01}"));
         assert_eq!(glyph_name_to_string("ft").as_deref(), Some("ft"));
@@ -4705,8 +4706,10 @@ mod tests {
     fn uni_hex_parsing() {
         assert_eq!(glyph_to_char("uni0041"), Some('A'));
         assert_eq!(glyph_to_char("uni00e9"), Some('\u{00e9}'));
-        // PUA F0xx symbol-encoding offset is stripped.
-        assert_eq!(glyph_to_char("uniF041"), Some('A'));
+        // The PUA F0xx symbol-encoding offset is kept, not stripped: the
+        // name says "code 0x41 of this font", and what that code reads as
+        // depends on the font's repertoire, which is not known here.
+        assert_eq!(glyph_to_char("uniF041"), Some('\u{F041}'));
     }
 
     #[test]

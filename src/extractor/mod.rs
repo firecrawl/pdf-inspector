@@ -2,7 +2,7 @@
 //!
 //! This module extracts text with position information for structure detection.
 
-mod base14;
+pub(crate) mod base14;
 mod clip_boundaries;
 pub(crate) mod content_decode;
 pub(crate) mod content_stream;

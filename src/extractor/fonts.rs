@@ -3075,7 +3075,7 @@ pub(crate) fn extract_text_from_operand(
         }
     })();
     result.map(|text| {
-        let (text, legacy_symbol_rewrite) = clean_symbol_pua(text);
+        let (text, legacy_symbol_rewrite) = clean_symbol_pua(text, base_font_name);
         let text = remap_texcm_math_symbols(text, base_font_name);
         (
             normalize_cp1252_controls(text, use_cp1252_fallback),
@@ -3210,12 +3210,35 @@ fn should_use_cp1252_single_byte_fallback(
     !non_cp1252_names.iter().any(|name| font_name.contains(name))
 }
 
-/// Apply the existing private-use cleanup without changing its output.
-/// The boolean records an actual heuristic rewrite, not a proven Unicode alias.
-fn clean_symbol_pua(text: String) -> (String, bool) {
+/// Read the private-use codes U+F000..=U+F0FF that symbol fonts produce: a
+/// Windows symbol font's (3,0) cmap exposes its code 0xNN at U+F0NN, and the
+/// ToUnicode CMaps generators build from such a cmap — Word's above all —
+/// pass that convention straight into the PDF, so U+F0B3 means "code 0xB3 of
+/// this font", not "the character U+F0B3".
+///
+/// For a font whose repertoire is known (`base14::symbol_family`: Symbol,
+/// ZapfDingbats, Wingdings) the code is read through that family's own table,
+/// which is the only way to tell the families apart: 0xB3 is ≥ in Symbol,
+/// 0xA7 is ♣ in Symbol but ▪ in Wingdings, 0xE0 is a rightwards arrow in
+/// Wingdings. A code the family has no glyph for keeps its private code
+/// point, which says "a glyph this reader cannot name" without inventing a
+/// character. That also keeps F080..=F09F out of the C1 control range, where
+/// dropping the offset put them: `normalize_cp1252_controls` lifts those back
+/// out for a simple font, but it is skipped for the Type0 fonts Word writes,
+/// so U+F09F reached the caller as U+009F.
+///
+/// Any other font's repertoire is unknown, so the legacy guess stands
+/// unchanged: the codes Word's bullet library draws a bullet with become
+/// one, F0FC a check mark, and the rest drop the F000 offset as if the font
+/// were Latin-1.
+///
+/// The boolean records a rewrite by that legacy guess — not a reading
+/// through a known repertoire, which is a decoding and not a guess at all.
+fn clean_symbol_pua(text: String, base_font_name: Option<&str>) -> (String, bool) {
     if !text.chars().any(|c| ('\u{F000}'..='\u{F0FF}').contains(&c)) {
         return (text, false);
     }
+    let family = base_font_name.and_then(crate::extractor::base14::symbol_family);
     let mut rewritten = false;
     let text = text
         .chars()
@@ -3225,6 +3248,10 @@ fn clean_symbol_pua(text: String) -> (String, bool) {
                 return c;
             }
             let low = code - 0xF000;
+            if let Some(family) = family {
+                return crate::extractor::base14::symbol_family_char(family, low as u8)
+                    .unwrap_or(c);
+            }
             let replacement = match low {
                 // Common bullets
                 0xA1 | 0xA7 | 0xB7 => '\u{2022}',
@@ -6680,8 +6707,74 @@ mod tests {
             ("Price \u{f024}", "Price $", true),
         ] {
             assert_eq!(
-                clean_symbol_pua(source.to_string()),
+                clean_symbol_pua(source.to_string(), None),
                 (expected.to_string(), rewritten)
+            );
+            // A font whose repertoire this reader does not know is read
+            // exactly as one with no name at all.
+            assert_eq!(
+                clean_symbol_pua(source.to_string(), Some("ABCDEF+TimesNewRomanPSMT")),
+                (expected.to_string(), rewritten)
+            );
+        }
+    }
+
+    #[test]
+    fn a_known_symbol_family_reads_private_codes_through_its_own_repertoire() {
+        for (base_font, source, expected) in [
+            // The signs Word writes as private codes, and the bullet the
+            // legacy guess already read correctly.
+            (
+                "ABCDEF+Symbol",
+                "\u{f0b3}\u{f0a3}\u{f06d}\u{f061}\u{f0b4}\u{f0b7}",
+                "\u{2265}\u{2264}\u{00B5}\u{03B1}\u{00D7}\u{2022}",
+            ),
+            // The same code, read through three repertoires.
+            ("SymbolMT", "\u{f0a7}", "\u{2663}"),
+            ("ABCDEF+Wingdings-Regular", "\u{f0a7}", "\u{25AA}"),
+            ("ZapfDingbats", "\u{f0a7}", "\u{2767}"),
+            // Wingdings arrows and its own check mark and bullet.
+            (
+                "Wingdings",
+                "\u{f0e0}\u{f0d8}\u{f0fc}\u{f09f}",
+                "\u{1F86A}\u{2B9A}\u{2713}\u{2022}",
+            ),
+            // A code the repertoire has no glyph for keeps its private code
+            // point: no character is invented, and no C0/C1 control is
+            // emitted where dropping the offset would produce one.
+            (
+                "Wingdings",
+                "\u{f07f}\u{f0ff}\u{f010}",
+                "\u{f07f}\u{f0ff}\u{f010}",
+            ),
+            // Text around the codes is untouched.
+            ("ABCDEF+Symbol", "n \u{f0b3} 3", "n \u{2265} 3"),
+        ] {
+            assert_eq!(
+                clean_symbol_pua(source.to_string(), Some(base_font)),
+                (expected.to_string(), false),
+                "{base_font} should read {source:?} through its own repertoire"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_wingdings_family_itself_is_read_as_wingdings() {
+        // Wingdings 2, Wingdings 3 and Webdings share the code space but
+        // not the repertoire, and a font that merely mentions the name is
+        // not it either: all keep the legacy reading.
+        for base_font in [
+            "Wingdings2",
+            "Wingdings 2",
+            "ABCDEF+Wingdings3",
+            "Webdings",
+            "MyWingdings",
+            "WingdingsClone",
+        ] {
+            assert_eq!(
+                clean_symbol_pua("\u{f0e0}".to_string(), Some(base_font)),
+                ("\u{00E0}".to_string(), true),
+                "{base_font} must not be read as Wingdings"
             );
         }
     }

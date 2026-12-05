@@ -169,6 +169,15 @@ that cleanup did not change a character; absence is not a general guarantee of
 decoding accuracy. Consumers correcting other text can use the marker to avoid
 treating a rewritten symbol as an authoritative Unicode value.
 
+The marker covers the font-blind fallback alone. A private-use code (U+F000 to
+U+F0FF, the convention Word writes for a symbol font's byte) painted in one of
+the families whose repertoire is known — Symbol, ZapfDingbats, Wingdings — is
+read through that family's own encoding table, and the field is then omitted:
+the character is as authoritative as one decoded through any other built-in
+encoding. The field is present only when the code came from a font whose
+repertoire is unknown, where it is mapped by position (U+F0xx read as U+00xx,
+plus a few bullet and check aliases) and the result really is a guess.
+
 ```typescript
 import { extractTextWithPositions } from '@firecrawl/pdf-inspector'
 
