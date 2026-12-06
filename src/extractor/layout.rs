@@ -791,12 +791,12 @@ fn find_relative_valleys(
 }
 
 /// Detect whether a side of a gutter consists predominantly of list-marker
-/// glyphs (•, ●, ○, ◦, ▪, ▫, ◆, ◇). A column of bullets on the left margin
+/// glyphs (•, ●, ○, ◦, ▪, ▫, ◆, ◇, ⭘). A column of bullets on the left margin
 /// creates a spurious histogram valley between the bullet and the content.
 /// Treating it as a real column splits each list item's text across two
 /// "columns," so we reject these candidates.
 fn is_list_marker_column(items: &[&&TextItem]) -> bool {
-    const LIST_MARKERS: &[char] = &['•', '●', '○', '◦', '▪', '▫', '◆', '◇', '■', '□'];
+    const LIST_MARKERS: &[char] = &['•', '●', '○', '◦', '▪', '▫', '◆', '◇', '■', '□', '⭘'];
     if items.is_empty() {
         return false;
     }

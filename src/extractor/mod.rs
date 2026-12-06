@@ -1174,7 +1174,7 @@ fn sort_along_x_keeping_marks(group: &mut [&TextItem]) {
 }
 
 fn is_standalone_bullet_text(text: &str) -> bool {
-    matches!(text.trim(), "•" | "○" | "●" | "◦")
+    matches!(text.trim(), "•" | "▪" | "⭘" | "○" | "●" | "◦")
 }
 
 fn first_text_char(text: &str) -> Option<char> {

@@ -771,7 +771,7 @@ fn unique_markdown_span(markdown: &str, span_text: &str) -> Option<(usize, usize
 }
 
 fn strip_list_marker(text: &str) -> Option<&str> {
-    const BULLETS: &[char] = &['•', '●', '○', '◦', '▪', '–', '—'];
+    const BULLETS: &[char] = &['•', '●', '○', '◦', '▪', '⭘', '–', '—'];
     let trimmed = text.trim_start();
     let remainder = trimmed
         .strip_prefix(BULLETS)?

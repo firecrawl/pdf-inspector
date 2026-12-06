@@ -449,11 +449,16 @@ pub struct TextItem {
     /// through that family's own encoding table and the flag stays `false`:
     /// the character is then as authoritative as any other decoded through
     /// a built-in encoding, even though the text differs from the raw
-    /// private code. `false` therefore means either that no private-use
-    /// code was seen or that one was resolved against a known repertoire;
+    /// private code. `false` therefore means that no private-use code was
+    /// seen, that one was resolved against a known repertoire, or that one
+    /// was left as it is: a code the family has no glyph or character for,
+    /// a code below U+F020, U+F07F, or a Windows-1252 code with no
+    /// character (U+F081, U+F08D, U+F08F, U+F090, U+F09D) keeps its
+    /// private-use code point rather than become a control character.
     /// `true` means the code came from a font whose repertoire is unknown
-    /// and was mapped by position (U+F0xx read as U+00xx, with a handful
-    /// of bullet and check aliases), which is a guess.
+    /// and was mapped by position (U+F0xx read as U+00xx, or as the
+    /// Windows-1252 character where U+00xx is a control, with a handful of
+    /// bullet and check aliases), which is a guess.
     pub legacy_symbol_rewrite: bool,
     /// Font size
     pub font_size: f32,

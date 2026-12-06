@@ -202,7 +202,10 @@ pub struct TextItem {
     /// the font was one of the known symbol families (Symbol, ZapfDingbats,
     /// Wingdings) and the private-use code was read through that family's
     /// own encoding table: that reading is not a guess, so it is not
-    /// flagged.
+    /// flagged. Absent as well when a private-use code was left as it is
+    /// (no glyph or character in the family, a code below U+F020, U+F07F,
+    /// or a Windows-1252 code with no character): the code point is kept
+    /// rather than turned into a control character.
     pub legacy_symbol_rewrite: Option<bool>,
     pub font_size: f64,
     pub page: u32,

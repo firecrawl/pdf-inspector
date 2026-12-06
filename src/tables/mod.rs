@@ -1408,7 +1408,7 @@ fn compact_marker_value(cell: &str) -> bool {
     }
     trimmed
         .chars()
-        .any(|ch| ch.is_ascii_digit() || matches!(ch, '•' | '●' | '·'))
+        .any(|ch| ch.is_ascii_digit() || matches!(ch, '•' | '▪' | '⭘' | '●' | '·'))
 }
 
 fn significant_side_x_clusters(rows: &[VisualRow], split_x: f32, left_side: bool) -> usize {

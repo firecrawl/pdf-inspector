@@ -72,31 +72,58 @@ pub(crate) enum SymbolFamily {
 /// The symbol repertoire a `/BaseFont` name designates, or `None` for a font
 /// whose repertoire this reader does not know.
 ///
-/// As strict as `base14_table` is for Symbol and ZapfDingbats, and for the
-/// same reason: these repertoires share no code with each other, so reading a
-/// code through the wrong one is worse than not reading it at all. Only the
-/// Wingdings family itself qualifies — never Wingdings 2, Wingdings 3 or
-/// Webdings, which are different fonts with different repertoires.
+/// The name is compared once the decorations a producer adds to a font's
+/// own name are gone ([`symbol_family_name`]): the subset prefix, the CMap a
+/// Type0 font's name ends with, and a style. What is left must then be the
+/// family's name exactly, as `base14_table` asks of Symbol and ZapfDingbats
+/// and for the same reason: these repertoires share no code with each
+/// other, so reading a code through the wrong one is worse than not reading
+/// it at all. Only the Wingdings family itself qualifies — never Wingdings
+/// 2, Wingdings 3 or Webdings, which are different fonts with different
+/// repertoires.
 pub(crate) fn symbol_family(base_font: &str) -> Option<SymbolFamily> {
-    match builtin_symbol_encoding(base_font) {
-        Some(crate::types::BaseEncoding::Symbol) => return Some(SymbolFamily::Symbol),
-        Some(crate::types::BaseEncoding::ZapfDingbats) => return Some(SymbolFamily::ZapfDingbats),
-        _ => {}
-    }
-    // Wingdings is not one of the standard 14, so it has no width table to
-    // key off; match the name itself, with the style suffixes Word writes.
-    match strip_subset_prefix(base_font).to_ascii_lowercase().as_str() {
-        "wingdings"
-        | "wingdingsregular"
-        | "wingdings-regular"
-        | "wingdings-bold"
-        | "wingdings,bold"
-        | "wingdings-italic"
-        | "wingdings,italic"
-        | "wingdings-bolditalic"
-        | "wingdings,bolditalic" => Some(SymbolFamily::Wingdings),
+    match symbol_family_name(base_font).as_str() {
+        "symbol" | "symbolmt" | "symbolitc" => Some(SymbolFamily::Symbol),
+        "zapfdingbats" | "dingbats" | "itczapfdingbats" | "zapfdingbatsitc" => {
+            Some(SymbolFamily::ZapfDingbats)
+        }
+        "wingdings" => Some(SymbolFamily::Wingdings),
         _ => None,
     }
+}
+
+/// A `/BaseFont` name in lower case without its subset prefix, without the
+/// `-Identity-H` or `-Identity-V` a Type0 font's name may end with, and
+/// without one style suffix (`,Bold`, `-Italic`, ` Regular`, `Regular`, …):
+/// a bold Symbol, which Word writes `Symbol,Bold`, draws the same glyph at
+/// each code as Symbol.
+fn symbol_family_name(base_font: &str) -> String {
+    let mut name = strip_subset_prefix(base_font).to_ascii_lowercase();
+    for cmap in ["-identity-h", "-identity-v"] {
+        if let Some(rest) = name.strip_suffix(cmap) {
+            name.truncate(rest.len());
+            break;
+        }
+    }
+    const STYLES: [&str; 6] = [
+        "bolditalic",
+        "boldoblique",
+        "bold",
+        "italic",
+        "oblique",
+        "regular",
+    ];
+    'styles: for style in STYLES {
+        if let Some(rest) = name.strip_suffix(style) {
+            let stem = rest.trim_end_matches([',', '-', ' ']);
+            // Only one separator, or none, between the name and its style.
+            if rest.len() - stem.len() <= 1 && !stem.is_empty() {
+                name.truncate(stem.len());
+                break 'styles;
+            }
+        }
+    }
+    name
 }
 
 /// Code → Unicode through a symbol family's own repertoire. `None` when
@@ -635,7 +662,9 @@ static ZAPFDINGBATS_ENCODING: &[(u8, char)] = &[
 /// new characters were accepted into Unicode 7.0, so some of them sit above
 /// the BMP (Supplemental Arrows-C, Ornamental Dingbats, Geometric Shapes
 /// Extended). 0x20 is the font's space, which a table of symbols does not
-/// cover; 0x7F and 0xFF are absent because Wingdings has no glyph there.
+/// cover. 0x7F is absent because Wingdings has no glyph there, and 0xFF,
+/// the Windows logo, because it is the one character the proposal leaves
+/// without a Unicode equivalent.
 #[rustfmt::skip]
 static WINGDINGS_ENCODING: &[(u8, char)] = &[
     (0x20, ' '), (0x21, '\u{1F589}'), (0x22, '\u{2702}'), (0x23, '\u{2701}'), (0x24, '\u{1F453}'), (0x25, '\u{1F56D}'),
@@ -753,6 +782,45 @@ mod tests {
         // The resolved chars have real AFM widths.
         let alpha_w = base14_char_width("Symbol", '\u{03B1}');
         assert!(alpha_w.is_some() && alpha_w != Some(500));
+    }
+
+    /// A family is recognised whatever decorations its name carries — a
+    /// subset prefix, a Type0 CMap, a style — and only that family: a name
+    /// that merely contains it is another font.
+    #[test]
+    fn symbol_families_are_recognised_under_their_decorations() {
+        for (name, family) in [
+            ("Symbol", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+SymbolMT", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+Symbol,Bold", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+SymbolMT,Bold", Some(SymbolFamily::Symbol)),
+            ("Symbol-Bold", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+Symbol-Identity-H", Some(SymbolFamily::Symbol)),
+            ("ZapfDingbats", Some(SymbolFamily::ZapfDingbats)),
+            ("ABCDEF+ZapfDingbatsITC", Some(SymbolFamily::ZapfDingbats)),
+            ("Wingdings", Some(SymbolFamily::Wingdings)),
+            ("ABCDEF+Wingdings-Regular", Some(SymbolFamily::Wingdings)),
+            (
+                "ABCDEF+Wingdings-Regular-Identity-H",
+                Some(SymbolFamily::Wingdings),
+            ),
+            ("Wingdings Regular", Some(SymbolFamily::Wingdings)),
+            ("WingdingsRegular", Some(SymbolFamily::Wingdings)),
+            ("ABCDEF+Wingdings,BoldItalic", Some(SymbolFamily::Wingdings)),
+            ("Wingdings-Identity-V", Some(SymbolFamily::Wingdings)),
+            // Other fonts, whose repertoires differ.
+            ("Wingdings2", None),
+            ("ABCDEF+Wingdings3-Bold", None),
+            ("Webdings", None),
+            ("SegoeUISymbol", None),
+            ("ABCDEF+MySymbol", None),
+            ("SymbolNeu", None),
+            ("Wingdings--Bold", None),
+            ("Bold", None),
+            ("TimesNewRomanPSMT", None),
+        ] {
+            assert_eq!(symbol_family(name), family, "{name}");
+        }
     }
 
     #[test]

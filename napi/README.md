@@ -176,7 +176,13 @@ read through that family's own encoding table, and the field is then omitted:
 the character is as authoritative as one decoded through any other built-in
 encoding. The field is present only when the code came from a font whose
 repertoire is unknown, where it is mapped by position (U+F0xx read as U+00xx,
-plus a few bullet and check aliases) and the result really is a guess.
+or as the Windows-1252 character where U+00xx is a control, plus a few bullet
+and check aliases) and the result really is a guess.
+
+A private-use code can also come through unchanged, with the field omitted: a
+code the family has no glyph or character for, a code below U+F020, U+F07F, or
+a code Windows-1252 leaves unassigned keeps its code point rather than become a
+control character.
 
 ```typescript
 import { extractTextWithPositions } from '@firecrawl/pdf-inspector'
