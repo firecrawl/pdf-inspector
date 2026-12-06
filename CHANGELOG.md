@@ -37,7 +37,13 @@ version and date. Earlier releases are described in their
   character where U+0080 to U+009F are C1 controls, as a simple font's bytes
   already did (U+F09F reads `Ÿ` where a Type0 font gave U+009F), and U+F07F
   and the five codes Windows-1252 leaves unassigned keep their private-use
-  code point.
+  code point. The same holds for the font's code in a `uniF07F` to
+  `uniF09F` glyph name and in an embedded TrueType program's Windows symbol
+  cmap: those used to become DEL or a C1 control before the font was
+  looked at, which reached the caller for DEL and the five unassigned codes
+  in any font, and for the whole range in a font whose name contains
+  `symbol`, `math`, `dingbat` or `emoji`, for which the Windows-1252 pass
+  is skipped.
 - A list whose bullet is the Wingdings small square (`▪`, `0xA7`) or circle
   (`⭘`, `0xA1`) of Word's bullet library is still a Markdown list. Both
   used to read as `•`; every check that takes `•` for a list marker now
@@ -49,7 +55,11 @@ version and date. Earlier releases are described in their
   font-blind fallback alone. It is no longer set when a known symbol
   family's own encoding table resolved the private-use code, because that
   reading is not a guess, nor when a code is left as its private-use code
-  point. It is still set for a font whose repertoire is unknown.
+  point. It is still set for a font whose repertoire is unknown, now also
+  where such a font's `uniF080` to `uniF09F` glyph name or symbol-cmap code
+  reads as its Windows-1252 character (`…`, `Ÿ`): that reading is the same
+  guess, where the code used to become a C1 control that a later pass
+  rewrote without setting the flag.
 - The four codes the fallback aliased regardless of the font — `0xA1`,
   `0xA7` and `0xB7` to a bullet, `0xFC` to a check mark — now follow the
   font. In Symbol that makes `0xA1` `ϒ` and `0xA7` `♣`, their values in
@@ -60,8 +70,10 @@ version and date. Earlier releases are described in their
   bulleted list, is unchanged.
 - In a font of a known family, a `uniF0XX` glyph name — in `/Differences`,
   in a Type 1 program's built-in encoding or in an embedded program — is
-  read through the family's table as well. Any other font's glyph names
-  read as before, and so does the public `glyph_names` module.
+  read through the family's table as well, each group of a name of several
+  (`uniF041F042`) and each component (`uniF0B7_uniF0A7`) included. Any
+  other font's glyph names read as before but for `uniF07F` to `uniF09F`
+  (see Fixed), and the public `glyph_names` module is unchanged.
 
 ## [1.27.2] - 2026-12-03
 

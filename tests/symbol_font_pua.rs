@@ -112,6 +112,63 @@ fn add_type0_font(
 /// has to go on is the names alone. Each glyph is a square, so none reads
 /// as blank.
 fn named_truetype(names: &[&str]) -> Vec<u8> {
+    truetype_program(names, &[])
+}
+
+/// A Windows symbol (3,0) `cmap` subtable, in format 4, that puts code
+/// `codes[i]` of the font at U+F000 + `codes[i]` and on glyph `i + 1`.
+fn symbol_cmap(codes: &[u8]) -> Vec<u8> {
+    let mut segments: Vec<(u16, u16)> = codes
+        .iter()
+        .enumerate()
+        .map(|(i, &code)| (0xF000 + u16::from(code), i as u16 + 1))
+        .collect();
+    segments.sort_unstable();
+    segments.push((0xFFFF, 0));
+    let count = segments.len() as u16;
+    let search_range = 2 * (1u16 << (15 - count.leading_zeros()));
+    let mut subtable = Vec::new();
+    for field in [
+        4,
+        16 + 8 * count,
+        0,
+        2 * count,
+        search_range,
+        search_range.trailing_zeros() as u16 - 1,
+        2 * count - search_range,
+    ] {
+        subtable.extend(field.to_be_bytes());
+    }
+    for (code, _) in &segments {
+        subtable.extend(code.to_be_bytes()); // endCode
+    }
+    subtable.extend(0u16.to_be_bytes()); // reservedPad
+    for (code, _) in &segments {
+        subtable.extend(code.to_be_bytes()); // startCode
+    }
+    for (code, glyph) in &segments {
+        let delta = if *code == 0xFFFF {
+            1
+        } else {
+            glyph.wrapping_sub(*code)
+        };
+        subtable.extend(delta.to_be_bytes()); // idDelta
+    }
+    for _ in &segments {
+        subtable.extend(0u16.to_be_bytes()); // idRangeOffset
+    }
+    let mut cmap = Vec::new();
+    for field in [0u16, 1, 3, 0] {
+        cmap.extend(field.to_be_bytes());
+    }
+    cmap.extend(12u32.to_be_bytes());
+    cmap.extend(subtable);
+    cmap
+}
+
+/// [`named_truetype`], with a Windows symbol `cmap` that puts each of
+/// `symbol_codes` on the glyph of the same rank when there are any.
+fn truetype_program(names: &[&str], symbol_codes: &[u8]) -> Vec<u8> {
     let num_glyphs = names.len() as u16 + 1;
     let square: Vec<u8> = {
         let mut g = Vec::new();
@@ -167,6 +224,9 @@ fn named_truetype(names: &[&str]) -> Vec<u8> {
         (b"maxp", maxp),
         (b"post", post),
     ];
+    if !symbol_codes.is_empty() {
+        tables.push((b"cmap", symbol_cmap(symbol_codes)));
+    }
     tables.sort_by_key(|(tag, _)| **tag);
     let mut font = 0x0001_0000u32.to_be_bytes().to_vec();
     font.extend((tables.len() as u16).to_be_bytes());
@@ -215,6 +275,35 @@ fn simple_pdf(base_font: &str, codes: &[u8], destinations: &[u32]) -> Vec<u8> {
         "FirstChar" => 0, "LastChar" => 255,
         "Widths" => Object::Array((0..=255).map(|_| 600.into()).collect()),
         "ToUnicode" => cmap,
+    });
+    let content: String = codes
+        .iter()
+        .enumerate()
+        .map(|(i, &code)| format!("BT /F1 10 Tf {} 300 Td <{:02X}> Tj ET\n", 90 + 40 * i, code))
+        .collect();
+    finish(doc, pages, content, font)
+}
+
+/// A one-page PDF showing `codes` of a simple TrueType font called
+/// `base_font` that has neither a ToUnicode CMap nor an `/Encoding`: its
+/// embedded `program` is all there is to read.
+fn simple_truetype_pdf(base_font: &str, program: Vec<u8>, codes: &[u8]) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let length = program.len() as i64;
+    let file = doc.add_object(Stream::new(dictionary! { "Length1" => length }, program));
+    let descriptor = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor", "FontName" => base_font,
+        "Flags" => 4, "ItalicAngle" => 0,
+        "Ascent" => 750, "Descent" => -250, "CapHeight" => 700, "StemV" => 80,
+        "FontBBox" => vec![0.into(), (-250).into(), 600.into(), 750.into()],
+        "FontFile2" => file,
+    });
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => base_font,
+        "FirstChar" => 0, "LastChar" => 255,
+        "Widths" => Object::Array((0..=255).map(|_| 600.into()).collect()),
+        "FontDescriptor" => descriptor,
     });
     let content: String = codes
         .iter()
@@ -569,5 +658,97 @@ fn the_same_code_reads_differently_in_each_repertoire() {
     ] {
         let bytes = type0_pdf(base_font, &[0xF0A7]);
         assert_reads(&bytes, 1, 90.0, expected, base_font);
+    }
+}
+
+/// The control characters, other than a line break, in `text`.
+fn controls(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| c.is_control() && *c != '\n')
+        .collect()
+}
+
+#[test]
+fn a_glyph_name_of_several_private_codes_reads_each_through_the_font() {
+    // A `uni` name of several groups, or of components, names a glyph that
+    // stands for several of the font's codes: each is read as the font
+    // reads that code alone, in a known family and outside one alike.
+    let names = ["uniF041F042", "uniF0B7_uniF0A7", "uniF0B3"];
+    let alone = ["uniF041", "uniF042", "uniF0B7", "uniF0A7", "uniF0B3"];
+    for (base_font, expected) in [
+        ("ABCDEF+Symbol", "\u{0391}\u{0392}\u{2022}\u{2663}\u{2265}"),
+        ("ABCDEF+MyDingbats", "AB\u{00B7}\u{00A7}\u{00B3}"),
+    ] {
+        let bytes = differences_pdf(base_font, 0x41, &names);
+        assert_reads(&bytes, names.len(), 90.0, expected, base_font);
+    }
+    for base_font in ["ABCDEF+Symbol", "ABCDEF+Wingdings-Regular", "ZapfDingbats"] {
+        let (joined, _, _) = readings(&differences_pdf(base_font, 0x41, &names), 3, 90.0);
+        let (one_by_one, _, _) = readings(&differences_pdf(base_font, 0x41, &alone), 5, 90.0);
+        assert_eq!(joined, one_by_one, "{base_font}");
+    }
+
+    // The same names in an embedded program, found through its Windows
+    // symbol cmap: the regions API does not read programs, so the text
+    // items and the markdown are compared.
+    let codes = [0x41, 0x42, 0x43];
+    let bytes = simple_truetype_pdf("ABCDEF+Symbol", truetype_program(&names, &codes), &codes);
+    let (items, markdown, _) = readings(&bytes, codes.len(), 90.0);
+    let expected = "\u{0391}\u{0392}\u{2022}\u{2663}\u{2265}";
+    assert_eq!(items, expected, "program names");
+    let in_markdown: String = markdown.chars().filter(|c| expected.contains(*c)).collect();
+    assert_eq!(
+        in_markdown, expected,
+        "program names: markdown ({markdown:?})"
+    );
+}
+
+#[test]
+fn a_private_code_of_another_font_never_reads_as_a_control() {
+    // Outside the known families a private code drops its offset, except
+    // where the byte would be DEL or a C1 control: there it reads as the
+    // Windows code page does (… and Ÿ), or keeps its private code point
+    // where that code page has nothing (0x81) or has DEL (0x7F). That has
+    // to hold whether a later Windows-1252 pass runs or not: it does not
+    // for a font whose name says `symbol`.
+    let codes: [u8; 5] = [0x41, 0x7F, 0x81, 0x85, 0x9F];
+    let expected = "A\u{F07F}\u{F081}\u{2026}\u{0178}";
+    let names: Vec<String> = codes
+        .iter()
+        .map(|code| format!("uniF0{code:02X}"))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let anonymous: Vec<String> = (1..=codes.len()).map(|gid| format!("g{gid}")).collect();
+    let anonymous: Vec<&str> = anonymous.iter().map(String::as_str).collect();
+    let gids: Vec<u8> = (1..=codes.len() as u8).collect();
+    for base_font in ["ABCDEF+MySymbolFont", "ABCDEF+ArialMT"] {
+        for (path, bytes) in [
+            // The program's glyph names, with no cmap to find them by.
+            (
+                "names",
+                simple_truetype_pdf(base_font, truetype_program(&names, &[]), &gids),
+            ),
+            // The program's Windows symbol cmap, with names that say nothing.
+            (
+                "symbol cmap",
+                simple_truetype_pdf(base_font, truetype_program(&anonymous, &codes), &codes),
+            ),
+            // `/Differences` names, with no program at all.
+            ("differences", differences_pdf(base_font, 0x41, &names)),
+        ] {
+            let label = format!("{base_font} {path}");
+            let (items, markdown, regions) = readings(&bytes, codes.len(), 90.0);
+            for (output, text) in [
+                ("items", &items),
+                ("markdown", &markdown),
+                ("regions", &regions),
+            ] {
+                assert!(controls(text).is_empty(), "{label} {output}: {text:?}");
+            }
+            assert_eq!(items, expected, "{label}");
+            // … and Ÿ are the legacy guess at work, and say so.
+            let flagged = rewrite_flags(&bytes).iter().filter(|flag| **flag).count();
+            assert_eq!(flagged, 2, "{label}");
+        }
     }
 }

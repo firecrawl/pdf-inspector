@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
-use crate::glyph_names::{glyph_name_to_font_string, glyph_name_to_string};
+use crate::glyph_names::{glyph_name_to_font_string, glyph_name_to_string, private_code_as_byte};
 
 /// pdf.js built-in CMaps, compiled into the binary.
 ///
@@ -2286,7 +2286,8 @@ fn build_cmap_from_truetype_of(font_data: &[u8], symbol_font: bool) -> Option<To
 /// it keeps that code point, for the family's repertoire to read
 /// (`extractor::fonts::clean_symbol_pua`), so that a simple Symbol or
 /// Wingdings font decodes the same as a Type0 one; any other font's is
-/// brought back to the byte XX ([`strip_pua_text`]).
+/// brought back to the byte XX, unless that byte is DEL or a C1 control
+/// ([`strip_pua_text`]).
 fn build_simple_cmap_from_truetype(font_data: &[u8], symbol_font: bool) -> Option<ToUnicodeCMap> {
     let face = ttf_parser::Face::parse(font_data, 0).ok()?;
     let gid_to_unicode = build_gid_to_unicode(&face, symbol_font)?;
@@ -2402,23 +2403,16 @@ fn build_simple_cmap_from_truetype(font_data: &[u8], symbol_font: bool) -> Optio
     Some(cmap)
 }
 
-/// Strip Private Use Area F000 offset (Windows Symbol encoding convention).
-/// [`strip_pua_char`] over a glyph's text: a lone private-use code point is
-/// brought back to the byte it stands for, longer texts are left alone.
+/// Strip Private Use Area F000 offset (Windows Symbol encoding convention)
+/// from a glyph's text: a lone private-use code point is brought back to the
+/// byte it stands for ([`private_code_as_byte`], which keeps DEL and the C1
+/// controls as the font's code for `clean_symbol_pua` to read), longer
+/// texts are left alone.
 fn strip_pua_text(text: &str) -> String {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
-        (Some(ch), None) => strip_pua_char(ch).to_string(),
+        (Some(ch), None) => private_code_as_byte(ch).to_string(),
         _ => text.to_string(),
-    }
-}
-
-fn strip_pua_char(ch: char) -> char {
-    let cp = ch as u32;
-    if (0xF000..=0xF0FF).contains(&cp) {
-        char::from_u32(cp - 0xF000).unwrap_or(ch)
-    } else {
-        ch
     }
 }
 

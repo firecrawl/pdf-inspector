@@ -1147,9 +1147,10 @@ fn type1_builtin_encoding(
                 .and_then(|o| o.as_name().ok())
                 .map(String::from_utf8_lossy);
             // A symbol font's `uniF0XX` names keep their code for the
-            // family's repertoire to read (`clean_symbol_pua`), so that
-            // block is a reading for such a font; any other private code
-            // point is none.
+            // family's repertoire to read (`clean_symbol_pua`), and any
+            // other font's keep it where the byte would be DEL or a C1
+            // control (`glyph_names::is_font_code`), so those codes are a
+            // reading; any other private code point is none.
             let symbol_font = base_font_name
                 .as_deref()
                 .and_then(crate::extractor::base14::symbol_family)
@@ -1162,7 +1163,7 @@ fn type1_builtin_encoding(
                         private_glyph_to_char(name, base_font_name.as_deref()).map(String::from)
                     })?;
                     let private = |c: char| {
-                        let own_code = symbol_font && ('\u{F000}'..='\u{F0FF}').contains(&c);
+                        let own_code = crate::glyph_names::is_font_code(c, symbol_font);
                         (('\u{E000}'..='\u{F8FF}').contains(&c) && !own_code) || c >= '\u{F0000}'
                     };
                     let reads = !text.chars().any(private)
