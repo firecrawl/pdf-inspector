@@ -677,6 +677,11 @@ fn a_glyph_name_of_several_private_codes_reads_each_through_the_font() {
     let alone = ["uniF041", "uniF042", "uniF0B7", "uniF0A7", "uniF0B3"];
     for (base_font, expected) in [
         ("ABCDEF+Symbol", "\u{0391}\u{0392}\u{2022}\u{2663}\u{2265}"),
+        (
+            "ABCDEF+Wingdings-Regular",
+            "\u{270C}\u{1F58F}\u{1F550}\u{25AA}\u{2BCF}",
+        ),
+        ("ZapfDingbats", "\u{2721}\u{2722}\u{2777}\u{2767}\u{2467}"),
         ("ABCDEF+MyDingbats", "AB\u{00B7}\u{00A7}\u{00B3}"),
     ] {
         let bytes = differences_pdf(base_font, 0x41, &names);
