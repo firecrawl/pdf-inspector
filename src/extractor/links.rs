@@ -523,6 +523,33 @@ mod tests {
     }
 
     #[test]
+    fn utf16be_field_name_and_value_are_decoded() {
+        let utf16be = |s: &str| {
+            let mut bytes = vec![0xFE, 0xFF];
+            bytes.extend(s.encode_utf16().flat_map(u16::to_be_bytes));
+            Object::String(bytes, lopdf::StringFormat::Hexadecimal)
+        };
+        let mut doc = Document::new();
+        let field_id = doc.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => utf16be("straße"),
+            "V" => utf16be("Raiffeisenstraße 1"),
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "AcroForm" => dictionary! {
+                "Fields" => vec![Object::Reference(field_id)],
+            },
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let items = extract_form_fields(&doc, &HashMap::new());
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "straße: Raiffeisenstraße 1");
+    }
+
+    #[test]
     fn kids_self_cycle_does_not_overflow_stack() {
         // A crafted AcroForm field that lists itself in `/Kids` must not send
         // the traversal into unbounded recursion.
