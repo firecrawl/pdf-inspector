@@ -726,6 +726,9 @@ fn extract_pages_markdown_mem_impl(
             .map(|(item, remove)| (item.clone(), *remove))
             .unzip();
 
+        let had_only_removed_page_numbers =
+            !page_items.is_empty() && page_number_removal_mask.iter().all(|removed| *removed);
+
         let page_rects: Vec<PdfRect> = all_rects
             .iter()
             .filter(|r| r.page == page_1idx)
@@ -835,7 +838,7 @@ fn extract_pages_markdown_mem_impl(
         let ocr_reason = page_ocr_reason(&ocr_reasons_by_page, page_1idx);
 
         let needs_ocr = ocr_reason.is_some()
-            || md.trim().is_empty()
+            || (md.trim().is_empty() && !had_only_removed_page_numbers)
             || has_gid
             || is_garbage_text(&md)
             || has_template_image

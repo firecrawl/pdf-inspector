@@ -11062,3 +11062,66 @@ fn test_renumbered_subset_whose_program_reads_the_renumbered_codes_is_remapped()
     );
     assert_eq!(read, ["(2)(4)"]);
 }
+
+#[test]
+fn folio_only_page_is_not_routed_to_ocr() {
+    // Issue #691: a page whose only text is its own page number must not be
+    // flagged needs_ocr once the folio is stripped.
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Stream};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let operations = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 10.into()]),
+        Operation::new("Td", vec![306.into(), 40.into()]),
+        Operation::new("Tj", vec![lopdf::Object::string_literal("1")]),
+        Operation::new("ET", vec![]),
+    ];
+    let content = Content { operations }.encode().unwrap();
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }
+        .into(),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let result = extract_pages_markdown_mem(&bytes, None).unwrap();
+    assert_eq!(result.pages.len(), 1);
+    assert!(
+        result.pages[0].markdown.trim().is_empty(),
+        "the page number should be stripped as a folio, got: {:?}",
+        result.pages[0].markdown
+    );
+    assert!(
+        !result.pages[0].needs_ocr,
+        "a page whose only text was its folio must not be routed to OCR"
+    );
+    assert_eq!(result.pages[0].ocr_reason, None);
+    assert!(result.pages_needing_ocr.is_empty());
+}
