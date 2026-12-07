@@ -90,7 +90,7 @@ pub struct PdfTypeResult {
     /// True when images provide essential context (e.g., template-based PDFs)
     pub ocr_recommended: bool,
     /// 1-indexed page numbers that need OCR (image-only or insufficient text).
-    /// Empty for TextBased. All pages for Scanned/ImageBased. Specific pages for Mixed.
+    /// Empty for TextBased. All pages for Scanned. Specific pages for ImageBased/Mixed.
     pub pages_needing_ocr: Vec<u32>,
     /// Per-page explanation for `pages_needing_ocr`: 1-indexed page → reason
     /// codes (`scanned`, `no_text`, `vector_text`, `invisible_text_layer`,
@@ -429,8 +429,8 @@ pub(crate) fn detect_from_document(
     // Phase 2: Build per-page OCR list
     let mut pages_needing_ocr = match pdf_type {
         PdfType::TextBased => Vec::new(),
-        PdfType::Scanned | PdfType::ImageBased => (1..=total_pages).collect(),
-        PdfType::Mixed => {
+        PdfType::Scanned => (1..=total_pages).collect(),
+        PdfType::Mixed | PdfType::ImageBased => {
             let mut ocr_pages = Vec::new();
             for page_num in 1..=total_pages {
                 let analysis = if let Some(cached) = analysis_cache.get(&page_num) {
