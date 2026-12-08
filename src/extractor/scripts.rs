@@ -12,6 +12,11 @@ use crate::text_utils::is_rtl_char;
 use crate::types::{ItemType, TextItem};
 use std::collections::HashMap;
 
+/// Word fragments (definite article "al", prefixes) are short — 1-3 glyphs.
+/// Longer RTL runs are likely annotations or standalone text, not fragments
+/// to fold into the anchor.
+const RTL_MAX_FRAGMENT_GLYPHS: usize = 3;
+
 /// Merge subscript/superscript glyph runs into their parent items, or flag
 /// them with a baseline offset when they cannot be fused.
 ///
@@ -442,7 +447,8 @@ fn apply_script_runs(mut items: Vec<TextItem>, runs: &[ScriptRun]) -> Vec<TextIt
             && rtl_letters
             && marks_ok
             && fusable_anchor_edge(anchor, run.anchor_on_left)
-            && !run_of_glyph.contains_key(&run.anchor);
+            && !run_of_glyph.contains_key(&run.anchor)
+            && run.glyphs.len() <= RTL_MAX_FRAGMENT_GLYPHS;
 
         let legacy_symbol_rewrite = run.glyphs.iter().any(|&g| items[g].legacy_symbol_rewrite);
         if fuse {
@@ -479,7 +485,7 @@ fn apply_script_runs(mut items: Vec<TextItem>, runs: &[ScriptRun]) -> Vec<TextIt
             // Arabic/Hebrew word fragment fused into its anchor word: no
             // <sup>/<sub>, just concatenation in reading order so "ال" + "مادة"
             // becomes the single searchable word "المادة".
-            let mapped: String = run.glyphs.iter().map(|&g| items[g].text.as_str()).collect();
+            let mapped: String = run.glyphs.iter().rev().map(|&g| items[g].text.as_str()).collect();
             let run_left = items[run.glyphs[0]].x;
             let run_right = item_right(&items[*run.glyphs.last().unwrap()]);
             let anchor = &mut items[run.anchor];
@@ -989,6 +995,20 @@ mod tests {
         let items = vec![
             make_item_fs("مادة", 100.0, 500.0, 40.0, 14.0),
             make_item_fs("ال", 140.0, 504.0, 12.0, 7.0),
+        ];
+        let merged = merge_subscript_items(items);
+        assert_eq!(texts(&merged), vec!["المادة"]);
+    }
+
+    #[test]
+    fn rtl_multi_glyph_fragment_fuses_in_reading_order() {
+        // Fragment glyphs are x-sorted LTR (screen order) but RTL reading
+        // order is right-to-left: "ال" reads أ ل, positioned visually as ل أ.
+        // Fusing in reading order (rev of x order) yields "المادة", not "لامادة".
+        let items = vec![
+            make_item_fs("ل", 140.0, 504.0, 5.0, 7.0),
+            make_item_fs("ا", 146.0, 504.0, 5.0, 7.0),
+            make_item_fs("مادة", 100.0, 500.0, 40.0, 14.0),
         ];
         let merged = merge_subscript_items(items);
         assert_eq!(texts(&merged), vec!["المادة"]);

@@ -7,27 +7,22 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
-## [1.27.2] - 2026-12-03
-
-Changes since 1.27.1.
-
-### Fixed
-
-- AcroForm field names and text or choice values are decoded as PDF text
-  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
-  text instead of its raw bytes with a NUL before every ASCII letter and
-  U+FFFD for the mark and each non-ASCII byte
-  ([#694](https://github.com/firecrawl/pdf-inspector/pull/694)).
-
 ## [Unreleased]
 
 ### Fixed
 
 - Right-to-left word fragments (the Arabic definite article "al" and
   similar prefixes) rendered slightly raised beside a word are fused into
-  their anchor instead of being emitted as a separate `<sup>`/`<sub>`
-  item. `المادة` now reads as one searchable word instead of splitting
+  their anchor instead of being emitted as a separate `<sup>`/`<sub>`.
+- RTL fragment glyphs are fused in logical reading order (right-to-left),
+  not screen order, so multi-glyph fragments such as "بسم" fuse as "بسم"
+  instead of backwards "مسب". Fragment fusion is restricted to short
+  word-fragment shapes (≤3 glyphs) so raised Arabic/Hebrew annotations are
+  not flattened into the anchor.
+  `المادة` now reads as one searchable word instead of splitting
   into "ال" + "مادة" and detaching "ال" into `<sup>ال</sup>`.
+
+## [1.27.2] - 2026-12-03
 
 ## [1.27.1] - 2026-11-24
 
