@@ -19,10 +19,20 @@ version and date. Earlier releases are described in their
   instead of backwards "مسب". Fragment fusion is restricted to short
   word-fragment shapes (≤3 glyphs) so raised Arabic/Hebrew annotations are
   not flattened into the anchor.
-  `المادة` now reads as one searchable word instead of splitting
+- `المادة` now reads as one searchable word instead of splitting
   into "ال" + "مادة" and detaching "ال" into `<sup>ال</sup>`.
 
 ## [1.27.2] - 2026-12-03
+
+Changes since 1.27.1.
+
+### Fixed
+
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte
+  ([#694](https://github.com/firecrawl/pdf-inspector/pull/694)).
 
 ## [1.27.1] - 2026-11-24
 
