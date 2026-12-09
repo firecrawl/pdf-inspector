@@ -88,9 +88,10 @@ impl ScannedForms {
         decoded_within(stream, size).map(Cow::Owned)
     }
 
-    /// Total bytes of the page's own content streams already decoded and
-    /// charged during `scan_page`, including one separator byte per stream
-    /// to match `Document::get_page_content_with_limit`.
+    /// Read cap for re-reading the page's own content streams via
+    /// `Document::get_page_content_with_limit`: the total stream bytes
+    /// already decoded and charged during `scan_page`, plus one newline
+    /// separator byte per stream that `get_page_content_with_limit` appends.
     pub(super) fn page_content_bytes(&self) -> usize {
         self.page_content_bytes
     }
@@ -475,8 +476,9 @@ struct ContentScanState<'a> {
     /// Decompressed byte length of every Form XObject already admitted and
     /// charged to `page_bytes_left` during this scan.
     decoded_form_sizes: HashMap<ObjectId, usize>,
-    /// Total decompressed bytes of the page's own content streams (plus one
-    /// separator byte per stream) already charged to `page_bytes_left`.
+    /// Read cap for re-reading the page's own content streams via
+    /// `Document::get_page_content_with_limit`: the stream bytes charged to
+    /// `page_bytes_left` plus one separator byte per stream.
     page_content_bytes: usize,
 }
 
