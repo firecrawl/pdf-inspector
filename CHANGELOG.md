@@ -11,10 +11,6 @@ version and date. Earlier releases are described in their
 
 ### Fixed
 
-- AcroForm field names and text or choice values are decoded as PDF text
-  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
-  text instead of its raw bytes with a NUL before every ASCII letter and
-  U+FFFD for the mark and each non-ASCII byte.
 - Arabic and Hebrew headings no longer come out with `<sup>` markers such as
   `## مادة الأولى:())<sup>ال</sup>`. Small Arabic or Hebrew letters and
   bracket pieces, including a bracketed number such as `(1)` or `(١)`, that touch a larger Arabic or Hebrew item are now part
@@ -24,10 +20,18 @@ version and date. Earlier releases are described in their
   still a footnote reference. A footnote digit that
   touches such a bracket still attaches to the word when it fits it. Latin
   and CJK footnote markers are unchanged (firecrawl/firecrawl#5931).
-- Known limitations: a small piece is rejoined only when its bold and italic
-  match the larger item and the larger item starts with an Arabic or Hebrew
-  letter. Layouts with a mixed-direction anchor, a style change inside a
-  marker, or brackets that cannot join may still render as before.
+
+## [1.27.2] - 2026-12-03
+
+Changes since 1.27.1.
+
+### Fixed
+
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte
+  ([#694](https://github.com/firecrawl/pdf-inspector/pull/694)).
 
 ## [1.27.1] - 2026-11-24
 
