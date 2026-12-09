@@ -11,10 +11,6 @@ version and date. Earlier releases are described in their
 
 ### Fixed
 
-- AcroForm field names and text or choice values are decoded as PDF text
-  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
-  text instead of its raw bytes with a NUL before every ASCII letter and
-  U+FFFD for the mark and each non-ASCII byte.
 - A digit that a font's ToUnicode map writes as another character now
   reads as the digit when the map is a complete table of ten `bfchar`
   entries for `0` to `9` in order and exactly one entry reads as a
@@ -22,6 +18,18 @@ version and date. Earlier releases are described in their
   because its glyph mapped to `(` between the glyphs of `0` and `2`,
   reads `(1)`. Entries set by `bfrange`, and tables with fewer than ten
   codes, are left as they are (firecrawl/firecrawl#5931).
+
+## [1.27.2] - 2026-12-03
+
+Changes since 1.27.1.
+
+### Fixed
+
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte
+  ([#694](https://github.com/firecrawl/pdf-inspector/pull/694)).
 
 ## [1.27.1] - 2026-11-24
 
