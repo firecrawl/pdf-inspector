@@ -4,9 +4,10 @@
 //! by sampling content streams for text operators (Tj/TJ) without loading
 //! all objects.
 
+use crate::extractor::MAX_FORM_XOBJECT_DEPTH;
 use crate::PdfError;
 use lopdf::{Document, Object, ObjectId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 mod content_geometry;
@@ -928,7 +929,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     // remaining page byte budget.
     let mut content_decode_truncated = executed.page_bytes_exceeded;
     if let Some((resource_dict, resource_ids)) = page_resources {
-        let mut visited = HashSet::new();
+        let mut visited = HashMap::new();
         if let Some(resources) = resource_dict {
             collect_fonts_from_resource_dict(doc, resources, &mut font_map);
             counts.add(scan_xobjects_in_resources(
@@ -1906,10 +1907,10 @@ fn used_fonts_have_decodable_text(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_xobjects_in_resources(
-    doc: &Document,
-    resources: &lopdf::Dictionary,
-    visited: &mut HashSet<ObjectId>,
+fn scan_xobjects_in_resources<'a>(
+    doc: &'a Document,
+    resources: &'a lopdf::Dictionary,
+    visited: &mut HashMap<ObjectId, u8>,
     unique_chars: &mut HashSet<u8>,
     used_font_ids: &mut HashSet<ObjectId>,
     font_map: &mut HashMap<ObjectId, FontInfo>,
@@ -1918,22 +1919,31 @@ fn scan_xobjects_in_resources(
     truncated: &mut bool,
 ) -> ContentCounts {
     let mut counts = ContentCounts::default();
+    let mut pending = VecDeque::from([(resources, 0u8)]);
 
-    let xobjects = match resources.get(b"XObject").ok() {
-        Some(Object::Dictionary(d)) => Some(d.clone()),
-        Some(Object::Reference(r)) => doc.get_dictionary(*r).ok().cloned(),
-        _ => None,
-    };
+    while let Some((current_resources, depth)) = pending.pop_front() {
+        let xobjects = match current_resources.get(b"XObject").ok() {
+            Some(Object::Dictionary(d)) => Some(d),
+            Some(Object::Reference(r)) => doc.get_dictionary(*r).ok(),
+            _ => None,
+        };
 
-    if let Some(xobj_dict) = xobjects {
+        let Some(xobj_dict) = xobjects else {
+            continue;
+        };
+
         for (_, obj) in xobj_dict.iter() {
             let Some(obj_id) = obj.as_reference().ok() else {
                 continue;
             };
-            if !visited.insert(obj_id) {
+            if visited
+                .get(&obj_id)
+                .is_some_and(|&prev_depth| depth >= prev_depth)
+            {
                 continue;
             }
             let Ok(Object::Stream(stream)) = doc.get_object(obj_id) else {
+                visited.insert(obj_id, 0);
                 continue;
             };
             let subtype = stream
@@ -1943,82 +1953,85 @@ fn scan_xobjects_in_resources(
                 .and_then(|o| o.as_name().ok());
             match subtype {
                 Some(b"Form") => {
-                    // Collect raw font names from this XObject's content stream.
-                    // Every form bound is counted here, invoked or not, as
-                    // the text and font tallies always have been; what the
-                    // page executes is followed from its own content, so
-                    // this scan follows no `Do`.
-                    let mut xobj_font_names: HashSet<Vec<u8>> = HashSet::new();
-                    let own_resources: Vec<&lopdf::Dictionary> =
-                        content_resources::stream_resources(doc, stream)
-                            .into_iter()
-                            .collect();
-                    // Reuse bytes for forms already decoded and charged during
-                    // `scan_page` so invoked forms do not consume the shared
-                    // per-page budget twice. Uninvoked forms decode within the
-                    // remaining budget (sticky once exceeded).
-                    if let Some(content) = scanned_forms.content(obj_id, stream) {
-                        counts.add(content_scan::scan_content_stream_alone(
-                            doc,
-                            &content,
-                            unique_chars,
-                            &mut xobj_font_names,
-                            &own_resources,
-                        ));
-                    } else if let Some(content) = (!*truncated)
-                        .then(|| content_resources::decoded_within(stream, *bytes_left))
-                        .flatten()
-                    {
-                        *bytes_left = bytes_left.saturating_sub(content.len());
-                        counts.add(content_scan::scan_content_stream_alone(
-                            doc,
-                            &content,
-                            unique_chars,
-                            &mut xobj_font_names,
-                            &own_resources,
-                        ));
-                    } else {
-                        *bytes_left = 0;
-                        *truncated = true;
+                    if depth > MAX_FORM_XOBJECT_DEPTH {
+                        continue;
                     }
+                    let first_visit = visited.insert(obj_id, depth).is_none();
 
                     // Resolve the Form XObject's /Resources — handle both inline
                     // dicts and indirect references (P2 fix: indirect refs were
                     // previously skipped by as_dict()).
-                    let xobj_res_owned;
                     let xobj_res = match stream.dict.get(b"Resources").ok() {
                         Some(Object::Dictionary(d)) => Some(d),
-                        Some(Object::Reference(r)) => {
-                            xobj_res_owned = doc.get_dictionary(*r).ok();
-                            xobj_res_owned
-                        }
+                        Some(Object::Reference(r)) => doc.get_dictionary(*r).ok(),
                         _ => None,
                     };
 
+                    if first_visit {
+                        // Collect raw font names from this XObject's content stream.
+                        // Every form bound is counted here, invoked or not, as
+                        // the text and font tallies always have been; what the
+                        // page executes is followed from its own content, so
+                        // this scan follows no `Do`.
+                        let mut xobj_font_names: HashSet<Vec<u8>> = HashSet::new();
+                        let own_resources: Vec<&lopdf::Dictionary> =
+                            content_resources::stream_resources(doc, stream)
+                                .into_iter()
+                                .collect();
+                        // Reuse bytes for forms already decoded and charged during
+                        // `scan_page` so invoked forms do not consume the shared
+                        // per-page budget twice. Uninvoked forms decode within the
+                        // remaining budget (sticky once exceeded).
+                        if let Some(content) = scanned_forms.content(obj_id, stream) {
+                            counts.add(content_scan::scan_content_stream_alone(
+                                doc,
+                                &content,
+                                unique_chars,
+                                &mut xobj_font_names,
+                                &own_resources,
+                            ));
+                        } else if let Some(content) = (!*truncated)
+                            .then(|| content_resources::decoded_within(stream, *bytes_left))
+                            .flatten()
+                        {
+                            *bytes_left = bytes_left.saturating_sub(content.len());
+                            counts.add(content_scan::scan_content_stream_alone(
+                                doc,
+                                &content,
+                                unique_chars,
+                                &mut xobj_font_names,
+                                &own_resources,
+                            ));
+                        } else {
+                            *bytes_left = 0;
+                            *truncated = true;
+                        }
+
+                        if let Some(res) = xobj_res {
+                            // Resolve font names against the XObject's own resource dict
+                            // (P1 fix: scoped resolution, not global name-based lookup)
+                            resolve_font_names_to_ids(doc, res, &xobj_font_names, used_font_ids);
+                            // Collect font definitions from this scope
+                            collect_fonts_from_resource_dict(doc, res, font_map);
+                        }
+                    }
+
                     if let Some(res) = xobj_res {
-                        // Resolve font names against the XObject's own resource dict
-                        // (P1 fix: scoped resolution, not global name-based lookup)
-                        resolve_font_names_to_ids(doc, res, &xobj_font_names, used_font_ids);
-                        // Collect font definitions from this scope
-                        collect_fonts_from_resource_dict(doc, res, font_map);
-                        // Recurse into nested XObjects
-                        counts.add(scan_xobjects_in_resources(
-                            doc,
-                            res,
-                            visited,
-                            unique_chars,
-                            used_font_ids,
-                            font_map,
-                            scanned_forms,
-                            bytes_left,
-                            truncated,
-                        ));
+                        // Walk nested XObjects iteratively. At `depth == MAX_FORM_XOBJECT_DEPTH`
+                        // we still inspect this form's resources for Image XObjects, while
+                        // skipping deeper Form XObjects. Re-visiting at a shallower depth
+                        // re-expands nested forms without recounting this form's own stream
+                        // or images.
+                        pending.push_back((res, depth + 1));
                     }
                 }
                 Some(b"Image") => {
+                    visited.insert(obj_id, 0);
                     counts.image_count += 1;
                 }
-                _ => {}
+                _ => {
+                    visited.insert(obj_id, 0);
+                }
             }
         }
     }
@@ -2280,7 +2293,7 @@ pub(crate) fn analyze_page_images(doc: &Document, page_id: ObjectId) -> (bool, u
     let mut has_images = false;
     let mut total_area: u64 = 0;
     let mut has_template_image = false;
-    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut visited: HashMap<ObjectId, u8> = HashMap::new();
 
     if let Ok(page_dict) = doc.get_dictionary(page_id) {
         let resources = match page_dict.get(b"Resources") {
@@ -2315,7 +2328,7 @@ pub(crate) fn analyze_page_images(doc: &Document, page_id: ObjectId) -> (bool, u
                             Ok(r) => r,
                             _ => continue,
                         };
-                        if !visited.insert(pat_ref) {
+                        if visited.insert(pat_ref, 0).is_some() {
                             continue;
                         }
                         if let Ok(Object::Stream(stream)) = doc.get_object(pat_ref) {
@@ -2436,93 +2449,102 @@ pub(crate) struct PageOcrSignals {
     pub(crate) has_invisible_text_layer: bool,
 }
 
-/// Recursively collect image dimensions from XObject resources,
-/// including images nested inside Form XObjects.
-fn collect_images_from_resources(
-    doc: &Document,
-    resources: &lopdf::Dictionary,
+/// Iteratively collect image dimensions from XObject resources,
+/// including images nested inside Form XObjects up to
+/// [`MAX_FORM_XOBJECT_DEPTH`].
+fn collect_images_from_resources<'a>(
+    doc: &'a Document,
+    resources: &'a lopdf::Dictionary,
     has_images: &mut bool,
     total_area: &mut u64,
     has_template_image: &mut bool,
     threshold: u64,
-    visited: &mut HashSet<ObjectId>,
+    visited: &mut HashMap<ObjectId, u8>,
 ) {
-    let xobject = match resources.get(b"XObject") {
-        Ok(obj) => obj,
-        _ => return,
-    };
-    let xobject_dict = match xobject {
-        Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        Object::Dictionary(dict) => Some(dict),
-        _ => None,
-    };
-    let Some(xobject_dict) = xobject_dict else {
-        return;
-    };
+    let mut pending = VecDeque::from([(resources, 0u8)]);
 
-    for (_, value) in xobject_dict.iter() {
-        let xobj_ref = match value.as_reference() {
-            Ok(r) => r,
-            _ => continue,
-        };
-        if !visited.insert(xobj_ref) {
+    while let Some((current_resources, depth)) = pending.pop_front() {
+        let Ok(xobject) = current_resources.get(b"XObject") else {
             continue;
-        }
-        let xobj = match doc.get_object(xobj_ref) {
-            Ok(o) => o,
-            _ => continue,
         };
-        let stream = match xobj.as_stream() {
-            Ok(s) => s,
-            _ => continue,
+        let xobject_dict = match xobject {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
         };
-        let subtype = match stream.dict.get(b"Subtype") {
-            Ok(s) => s,
-            _ => continue,
-        };
-        let name = match subtype.as_name() {
-            Ok(n) => n,
-            _ => continue,
+        let Some(xobject_dict) = xobject_dict else {
+            continue;
         };
 
-        if name == b"Image" {
-            *has_images = true;
-            let width = stream
-                .dict
-                .get(b"Width")
-                .ok()
-                .and_then(|w| w.as_i64().ok())
-                .unwrap_or(0) as u64;
-            let height = stream
-                .dict
-                .get(b"Height")
-                .ok()
-                .and_then(|h| h.as_i64().ok())
-                .unwrap_or(0) as u64;
-            let area = width * height;
-            *total_area += area;
-            if area >= threshold {
-                *has_template_image = true;
+        for (_, value) in xobject_dict.iter() {
+            let Ok(xobj_ref) = value.as_reference() else {
+                continue;
+            };
+            if visited
+                .get(&xobj_ref)
+                .is_some_and(|&prev_depth| depth >= prev_depth)
+            {
+                continue;
             }
-        } else if name == b"Form" {
-            // Recurse into Form XObject's own Resources
-            if let Ok(form_resources) = stream.dict.get(b"Resources") {
-                let form_res_dict = match form_resources {
-                    Object::Reference(id) => doc.get_dictionary(*id).ok(),
-                    Object::Dictionary(dict) => Some(dict),
-                    _ => None,
-                };
-                if let Some(form_res) = form_res_dict {
-                    collect_images_from_resources(
-                        doc,
-                        form_res,
-                        has_images,
-                        total_area,
-                        has_template_image,
-                        threshold,
-                        visited,
-                    );
+            let Ok(xobj) = doc.get_object(xobj_ref) else {
+                visited.insert(xobj_ref, 0);
+                continue;
+            };
+            let Ok(stream) = xobj.as_stream() else {
+                visited.insert(xobj_ref, 0);
+                continue;
+            };
+            let Ok(subtype) = stream.dict.get(b"Subtype") else {
+                visited.insert(xobj_ref, 0);
+                continue;
+            };
+            let Ok(name) = subtype.as_name() else {
+                visited.insert(xobj_ref, 0);
+                continue;
+            };
+
+            if name == b"Image" {
+                visited.insert(xobj_ref, 0);
+                *has_images = true;
+                let width = stream
+                    .dict
+                    .get(b"Width")
+                    .ok()
+                    .and_then(|w| w.as_i64().ok())
+                    .unwrap_or(0) as u64;
+                let height = stream
+                    .dict
+                    .get(b"Height")
+                    .ok()
+                    .and_then(|h| h.as_i64().ok())
+                    .unwrap_or(0) as u64;
+                let area = width * height;
+                *total_area += area;
+                if area >= threshold {
+                    *has_template_image = true;
                 }
+            } else if name == b"Form" {
+                if depth > MAX_FORM_XOBJECT_DEPTH {
+                    continue;
+                }
+                visited.insert(xobj_ref, depth);
+                // Walk Form XObject's own Resources iteratively. At
+                // `depth == MAX_FORM_XOBJECT_DEPTH` we still inspect this
+                // form's resources for Image XObjects without entering deeper
+                // Form XObjects. Re-visiting at a shallower depth re-expands
+                // nested forms without recounting this form's own images.
+                if let Ok(form_resources) = stream.dict.get(b"Resources") {
+                    let form_res_dict = match form_resources {
+                        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                        Object::Dictionary(dict) => Some(dict),
+                        _ => None,
+                    };
+                    if let Some(form_res) = form_res_dict {
+                        pending.push_back((form_res, depth + 1));
+                    }
+                }
+            } else {
+                visited.insert(xobj_ref, 0);
             }
         }
     }
@@ -5371,5 +5393,461 @@ mod tests {
             &mut cache_only,
         ));
         assert!(truncated_only);
+    }
+
+    /// Build a single-page PDF with a chain of `chain_len` nested Form XObjects
+    /// (`F_0` -> `F_1` -> ... -> `F_{chain_len - 1}`). The leaf form holds a
+    /// text operator and binds an Image XObject of size `100 x 200`.
+    fn nested_form_chain_doc(chain_len: usize, invoke_chain: bool) -> (Document, ObjectId) {
+        use lopdf::{dictionary, Stream};
+
+        assert!(chain_len >= 1);
+        let mut doc = Document::new();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 100,
+                "Height" => 200,
+            },
+            vec![0u8; 16],
+        ));
+
+        let form_ids: Vec<ObjectId> = (0..chain_len).map(|_| doc.new_object_id()).collect();
+
+        // Leaf form at depth `chain_len - 1`
+        let leaf_content = if invoke_chain {
+            b"BT /F1 12 Tf (Leaf text) Tj ET /Im0 Do".to_vec()
+        } else {
+            b"BT /F1 12 Tf (Leaf text) Tj ET".to_vec()
+        };
+        doc.set_object(
+            form_ids[chain_len - 1],
+            Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                        "XObject" => dictionary! { "Im0" => Object::Reference(img_id) },
+                    },
+                },
+                leaf_content,
+            ),
+        );
+
+        // Intermediate wrapper forms
+        for i in (0..chain_len - 1).rev() {
+            let content = if invoke_chain {
+                b"/FmNext Do".to_vec()
+            } else {
+                Vec::new()
+            };
+            doc.set_object(
+                form_ids[i],
+                Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                        "Resources" => dictionary! {
+                            "XObject" => dictionary! { "FmNext" => Object::Reference(form_ids[i + 1]) },
+                        },
+                    },
+                    content,
+                ),
+            );
+        }
+
+        let page_content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            if invoke_chain {
+                b"/Fm0 Do".to_vec()
+            } else {
+                Vec::new()
+            },
+        ));
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(page_content_id),
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Fm0" => Object::Reference(form_ids[0]) },
+            },
+        });
+        doc.set_object(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            },
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        (doc, page_id)
+    }
+
+    #[test]
+    fn deep_nested_form_xobject_chain_terminates_at_depth_cap() {
+        let (doc, page_id) = nested_form_chain_doc(5_000, true);
+
+        let analysis = analyze_page_content(&doc, page_id);
+        assert_eq!(analysis.text_operator_count, 0);
+        assert!(!analysis.has_images);
+
+        let (has_images, total_area, has_template) = analyze_page_images(&doc, page_id);
+        assert!(!has_images);
+        assert_eq!(total_area, 0);
+        assert!(!has_template);
+
+        let result = detect_from_document(&doc, 1, &DetectionConfig::default()).unwrap();
+        assert_eq!(result.page_count, 1);
+        assert_eq!(result.pages_sampled, 1);
+    }
+
+    #[test]
+    fn nested_form_xobject_depth_boundary() {
+        // Depth 0..=MAX_FORM_XOBJECT_DEPTH (MAX_FORM_XOBJECT_DEPTH + 1 forms)
+        // is walked, including images bound in the deepest admitted form.
+        let at_cap_len = usize::from(MAX_FORM_XOBJECT_DEPTH) + 1;
+        let (doc_at_cap, page_at_cap) = nested_form_chain_doc(at_cap_len, false);
+        let analysis_at_cap = analyze_page_content(&doc_at_cap, page_at_cap);
+        assert_eq!(analysis_at_cap.text_operator_count, 1);
+        assert!(analysis_at_cap.has_images);
+
+        let (has_images, total_area, _) = analyze_page_images(&doc_at_cap, page_at_cap);
+        assert!(has_images);
+        assert_eq!(total_area, 100 * 200);
+
+        // One level past MAX_FORM_XOBJECT_DEPTH is skipped.
+        let (doc_over_cap, page_over_cap) = nested_form_chain_doc(at_cap_len + 1, false);
+        let analysis_over_cap = analyze_page_content(&doc_over_cap, page_over_cap);
+        assert_eq!(analysis_over_cap.text_operator_count, 0);
+        assert!(!analysis_over_cap.has_images);
+
+        let (has_images, total_area, _) = analyze_page_images(&doc_over_cap, page_over_cap);
+        assert!(!has_images);
+        assert_eq!(total_area, 0);
+    }
+
+    #[test]
+    fn form_xobject_shared_across_deep_and_shallow_paths_is_scanned() {
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::new();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 50,
+                "Height" => 40,
+            },
+            vec![0u8; 8],
+        ));
+        let shared_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                    "XObject" => dictionary! { "Im0" => Object::Reference(img_id) },
+                },
+            },
+            b"BT /F1 12 Tf (Shared form) Tj ET".to_vec(),
+        ));
+
+        // Chain placing `shared_id` beyond MAX_FORM_XOBJECT_DEPTH.
+        let deep_len = usize::from(MAX_FORM_XOBJECT_DEPTH) + 2;
+        let mut next = shared_id;
+        for _ in 0..deep_len {
+            next = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "FmNext" => Object::Reference(next) },
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+
+        let page_content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(page_content_id),
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "ADeep" => Object::Reference(next),
+                    "ZShallow" => Object::Reference(shared_id),
+                },
+            },
+        });
+        doc.set_object(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            },
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let analysis = analyze_page_content(&doc, page_id);
+        assert_eq!(analysis.text_operator_count, 1);
+        assert!(analysis.has_images);
+
+        let (has_images, total_area, _) = analyze_page_images(&doc, page_id);
+        assert!(has_images);
+        assert_eq!(total_area, 50 * 40);
+    }
+
+    #[test]
+    fn cyclic_form_xobjects_terminate_cleanly() {
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::new();
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 30,
+                "Height" => 20,
+            },
+            vec![0u8; 8],
+        ));
+        let f0 = doc.new_object_id();
+        let f1 = doc.new_object_id();
+        doc.set_object(
+            f0,
+            Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "F1" => Object::Reference(f1) },
+                    },
+                },
+                b"BT (one) Tj ET".to_vec(),
+            ),
+        );
+        doc.set_object(
+            f1,
+            Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! {
+                            "F0" => Object::Reference(f0),
+                            "Im0" => Object::Reference(img_id),
+                        },
+                    },
+                },
+                b"BT (two) Tj ET".to_vec(),
+            ),
+        );
+
+        let page_content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(page_content_id),
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "F0" => Object::Reference(f0) },
+            },
+        });
+        doc.set_object(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            },
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let analysis = analyze_page_content(&doc, page_id);
+        assert_eq!(analysis.text_operator_count, 2);
+        assert!(analysis.has_images);
+
+        let (has_images, total_area, _) = analyze_page_images(&doc, page_id);
+        assert!(has_images);
+        assert_eq!(total_area, 30 * 20);
+    }
+
+    #[test]
+    fn form_reached_near_depth_cap_reexpands_from_shallower_root() {
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::new();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let own_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 10,
+                "Height" => 10,
+            },
+            vec![0u8; 8],
+        ));
+        let child_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 20,
+                "Height" => 30,
+            },
+            vec![0u8; 8],
+        ));
+        let child_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                    "XObject" => dictionary! { "ImChild" => Object::Reference(child_img_id) },
+                },
+            },
+            b"BT /F1 12 Tf (Child) Tj ET".to_vec(),
+        ));
+        let shared_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                    "XObject" => dictionary! {
+                        "ImOwn" => Object::Reference(own_img_id),
+                        "Child" => Object::Reference(child_form_id),
+                    },
+                },
+            },
+            b"BT /F1 12 Tf (Shared) Tj ET".to_vec(),
+        ));
+
+        // Wrap `shared_form_id` in `MAX_FORM_XOBJECT_DEPTH` layers so it is first
+        // reached right at `depth == MAX_FORM_XOBJECT_DEPTH`, leaving `child_form_id`
+        // past the cap on the first walk.
+        let mut deep_entry = shared_form_id;
+        for _ in 0..MAX_FORM_XOBJECT_DEPTH {
+            deep_entry = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "Next" => Object::Reference(deep_entry) },
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+
+        // Pattern binds `shared_form_id` at depth 0 (second root in `analyze_page_images`).
+        let pattern_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "XStep" => 100,
+                "YStep" => 100,
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Direct" => Object::Reference(shared_form_id) },
+                },
+            },
+            Vec::new(),
+        ));
+
+        // Inherited parent `/Pages` resources also bind `shared_form_id` at depth 0
+        // (second root in `analyze_page_content`).
+        let inherited_res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Direct" => Object::Reference(shared_form_id) },
+        });
+
+        let page_content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(page_content_id),
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Deep" => Object::Reference(deep_entry) },
+                "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) },
+            },
+        });
+        doc.set_object(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "Resources" => Object::Reference(inherited_res_id),
+            },
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        // `analyze_page_images` walks page resources first (hitting `shared_form_id`
+        // at MAX_FORM_XOBJECT_DEPTH), then pattern resources (hitting it at depth 0).
+        // `child_img_id` must be discovered without recounting `own_img_id`.
+        let (has_images, total_area, _) = analyze_page_images(&doc, page_id);
+        assert!(has_images);
+        assert_eq!(total_area, 10 * 10 + 20 * 30);
+
+        // `analyze_page_content` walks page resources first, then inherited `/Pages`
+        // resources. `child_form_id`'s text and image must be counted without
+        // recounting `shared_form_id`'s own text or image.
+        let analysis = analyze_page_content(&doc, page_id);
+        assert_eq!(analysis.text_operator_count, 2);
+        assert_eq!(analysis.image_count, 2);
+        assert!(analysis.has_images);
     }
 }
