@@ -563,9 +563,9 @@ fn parse_classic_xref_table_inner(
 }
 
 /// Span `[start, end)` of the dictionary beginning at `pos` (which must be
-/// `<<`), honouring nested dictionaries up to `MAX_TRAILER_DEPTH` and skipping
-/// literal strings, hex strings and `%` comments so a `>>` inside any of those
-/// does not end it early.
+/// `<<`), honouring nested dictionaries and arrays up to `MAX_TRAILER_DEPTH`
+/// and skipping literal strings, hex strings and `%` comments so a `>>` inside
+/// any of those does not end it early.
 fn pdf_dictionary_span(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
     pdf_dictionary_span_bounded(buf, pos, MAX_TRAILER_DEPTH)
 }
@@ -574,26 +574,48 @@ fn pdf_dictionary_span_bounded(buf: &[u8], pos: usize, max_depth: usize) -> Opti
     if !buf[pos..].starts_with(b"<<") {
         return None;
     }
+    let cap = max_depth.min(MAX_TRAILER_DEPTH);
+    // true = dictionary (`<<`), false = array (`[`).
+    let mut stack = [false; MAX_TRAILER_DEPTH];
     let mut depth = 0usize;
     let mut i = pos;
     while i < buf.len() {
         match buf[i] {
             b'<' if buf[i..].starts_with(b"<<") => {
-                depth += 1;
-                if depth > max_depth {
+                if depth >= cap {
                     return None;
                 }
+                stack[depth] = true;
+                depth += 1;
                 i += 2;
             }
             b'>' if buf[i..].starts_with(b">>") => {
+                if depth == 0 || !stack[depth - 1] {
+                    return None;
+                }
                 depth -= 1;
                 i += 2;
                 if depth == 0 {
                     return Some((pos, i));
                 }
             }
+            b'[' => {
+                if depth >= cap {
+                    return None;
+                }
+                stack[depth] = false;
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                if depth == 0 || stack[depth - 1] {
+                    return None;
+                }
+                depth -= 1;
+                i += 1;
+            }
             b'<' => i = skip_hex_string(buf, i)?,
-            b'(' => i = skip_literal_string(buf, i, max_depth.saturating_sub(depth))?,
+            b'(' => i = skip_literal_string(buf, i, cap - depth)?,
             b'%' => i = skip_comment(buf, i),
             _ => i += 1,
         }
@@ -690,6 +712,9 @@ fn skip_pdf_object(buf: &[u8], pos: usize, depth: usize) -> Option<usize> {
         b'(' => skip_literal_string(buf, pos, MAX_TRAILER_DEPTH.saturating_sub(depth)),
         b'/' => Some(pdf_token_end(buf, pos + 1)),
         b'[' => {
+            if depth >= MAX_TRAILER_DEPTH {
+                return None;
+            }
             let mut i = pos + 1;
             loop {
                 i = skip_ws_and_comments(buf, i);
@@ -745,7 +770,7 @@ fn find_dict_key(dict: &[u8], key: &[u8]) -> Option<usize> {
         if &dict[pos..name_end] == key {
             return Some(value_pos);
         }
-        pos = skip_pdf_object(dict, value_pos, 0)?;
+        pos = skip_pdf_object(dict, value_pos, 1)?;
     }
 }
 
@@ -1221,15 +1246,68 @@ mod tests {
         assert_eq!(pdf_dictionary_span(&combined_over_limit, 0), None);
 
         // Array nesting + literal-string parenthesis nesting share the same cap.
+        // Outer dict (1) + 20 arrays + (MAX_TRAILER_DEPTH - 21) nested parens = MAX_TRAILER_DEPTH.
+        let mut arr_at_limit = b"<< /A ".to_vec();
+        arr_at_limit.extend(std::iter::repeat_n(b'[', 20));
+        arr_at_limit.push(b'(');
+        arr_at_limit.extend(std::iter::repeat_n(b'(', MAX_TRAILER_DEPTH - 21));
+        arr_at_limit.extend(std::iter::repeat_n(b')', MAX_TRAILER_DEPTH - 21));
+        arr_at_limit.push(b')');
+        arr_at_limit.extend(std::iter::repeat_n(b']', 20));
+        arr_at_limit.extend_from_slice(b" /Prev 1 >>");
+        assert_eq!(
+            pdf_dictionary_span(&arr_at_limit, 0),
+            Some((0, arr_at_limit.len()))
+        );
+        assert!(find_dict_key(&arr_at_limit, b"/Prev").is_some());
+
         let mut arr_over = b"<< /A ".to_vec();
         arr_over.extend(std::iter::repeat_n(b'[', 20));
         arr_over.push(b'(');
-        arr_over.extend(std::iter::repeat_n(b'(', MAX_TRAILER_DEPTH - 19));
-        arr_over.extend(std::iter::repeat_n(b')', MAX_TRAILER_DEPTH - 19));
+        arr_over.extend(std::iter::repeat_n(b'(', MAX_TRAILER_DEPTH - 20));
+        arr_over.extend(std::iter::repeat_n(b')', MAX_TRAILER_DEPTH - 20));
         arr_over.push(b')');
         arr_over.extend(std::iter::repeat_n(b']', 20));
         arr_over.extend_from_slice(b" /Prev 1 >>");
+        assert_eq!(pdf_dictionary_span(&arr_over, 0), None);
         assert_eq!(find_dict_key(&arr_over, b"/Prev"), None);
+    }
+
+    #[test]
+    fn deeply_nested_arrays_in_trailer_are_rejected() {
+        let make_subdict_arrays = |dict_depth: usize, array_depth: usize| -> Vec<u8> {
+            let mut d = Vec::new();
+            for _ in 0..dict_depth {
+                d.extend_from_slice(b"<< /A ");
+            }
+            d.extend(std::iter::repeat_n(b'[', array_depth));
+            d.push(b'1');
+            d.extend(std::iter::repeat_n(b']', array_depth));
+            for _ in 0..dict_depth {
+                d.extend_from_slice(b" >>");
+            }
+            d
+        };
+
+        // Combined dict + array depth at the limit passes.
+        let at_limit = make_subdict_arrays(2, MAX_TRAILER_DEPTH - 2);
+        assert_eq!(pdf_dictionary_span(&at_limit, 0), Some((0, at_limit.len())));
+
+        // One more array level inside the subdictionary exceeds MAX_TRAILER_DEPTH.
+        let over_limit = make_subdict_arrays(2, MAX_TRAILER_DEPTH - 1);
+        assert_eq!(pdf_dictionary_span(&over_limit, 0), None);
+
+        // Unbalanced containers inside a trailer dictionary are rejected.
+        assert_eq!(pdf_dictionary_span(b"<< /A [ >>", 0), None);
+        assert_eq!(pdf_dictionary_span(b"<< /A ] >>", 0), None);
+
+        // Full repair rejects trailers containing over-depth arrays in a subdictionary.
+        let mut doc = b"%PDF-1.7\n".to_vec();
+        let xref = doc.len();
+        doc.extend_from_slice(b"xref\n0 1\n0000000000 65535 f\ntrailer\n");
+        doc.extend_from_slice(&over_limit);
+        doc.extend_from_slice(format!("\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        assert!(rebuild_short_xref_entries(&doc).is_none());
     }
 
     #[test]
