@@ -299,7 +299,7 @@ fn page_content_stream_past_budget_marks_scan_incomplete() {
         {
             let _budget = PageBytesBudget::set(first.len() + second.len() - 1);
             let mut bytes_left = page_content_bytes_budget();
-            let (executed, counts) = scan_page_content(
+            let (executed, counts, _scanned_forms) = scan_page_content(
                 &doc,
                 page_id,
                 &mut HashSet::new(),
@@ -448,4 +448,53 @@ fn invoked_form_shares_page_decode_budget() {
     assert!(analysis.content_decode_truncated);
     assert!(analysis.form_bytes_exceeded);
     assert_eq!(analysis.text_operator_count, 0);
+}
+
+/// An invoked Form XObject is decoded and charged once during `scan_page` and
+/// reused in `scan_xobjects_in_resources` rather than consuming the shared
+/// per-page budget twice, so a tight budget matching the single-pass byte
+/// total admits both the invoked form and a second bound form without
+/// truncating.
+#[test]
+fn invoked_form_is_not_double_charged_in_bound_form_walk() {
+    let page_stream = "/FmInvoked Do";
+    let invoked_body = format!(
+        "{}BT /F1 12 Tf (invoked) Tj ET",
+        "% padding comment line\n".repeat(150)
+    );
+    let bound_body = format!(
+        "{}BT /F1 12 Tf (bound) Tj ET",
+        "% padding comment line\n".repeat(50)
+    );
+    let forms = [
+        TestForm {
+            name: "FmInvoked",
+            content: invoked_body.as_str(),
+            ..PAGE_FORM
+        },
+        TestForm {
+            name: "FmBound",
+            content: bound_body.as_str(),
+            ..PAGE_FORM
+        },
+    ];
+    let (mut doc, page_id, content_id) = synthetic_page(false, false, &forms);
+    set_page_content(&mut doc, content_id, page_stream);
+    resource_stream_mut(&mut doc, page_id, b"XObject", "FmInvoked")
+        .compress()
+        .unwrap();
+    resource_stream_mut(&mut doc, page_id, b"XObject", "FmBound")
+        .compress()
+        .unwrap();
+
+    // Budget equals the exact single-pass total: if FmInvoked were charged a
+    // second time in scan_xobjects_in_resources, the budget would be exceeded
+    // and FmBound would be skipped.
+    let single_pass_total = page_stream.len() + invoked_body.len() + bound_body.len();
+    assert!(single_pass_total < page_stream.len() + 2 * invoked_body.len());
+    let _budget = PageBytesBudget::set(single_pass_total);
+    let analysis = analyze_page_content(&doc, page_id);
+    assert!(!analysis.content_decode_truncated);
+    assert!(!analysis.form_bytes_exceeded);
+    assert_eq!(analysis.text_operator_count, 2);
 }

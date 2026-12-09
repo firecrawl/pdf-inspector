@@ -22,6 +22,7 @@ use super::{
 };
 use crate::extractor::{visible_page_box, PageBox};
 use lopdf::{Document, Object, ObjectId};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -64,22 +65,50 @@ pub(super) struct ExecutedContent {
     pub(super) page_bytes_exceeded: bool,
 }
 
+/// Form XObjects already decoded and charged against the page's shared byte
+/// budget during `scan_page`, so `scan_xobjects_in_resources` can reuse
+/// cached bytes or decode within the already-charged length without charging
+/// the same form twice.
+pub(super) struct ScannedForms {
+    cached: HashMap<ObjectId, Rc<FormContent>>,
+    sizes: HashMap<ObjectId, usize>,
+}
+
+impl ScannedForms {
+    /// Returns the form's decompressed bytes if `scan_page` already decoded
+    /// and charged `id` to the page budget, or `None` if `id` was not read
+    /// during the executed scan.
+    pub(super) fn content(&self, id: ObjectId, stream: &lopdf::Stream) -> Option<Cow<'_, [u8]>> {
+        if let Some(cached) = self.cached.get(&id) {
+            return Some(Cow::Borrowed(&cached.content));
+        }
+        let &size = self.sizes.get(&id)?;
+        decoded_within(stream, size).map(Cow::Owned)
+    }
+}
+
 /// The page's content streams read as one — the text render mode and the
 /// matrix carry from each to the next — and followed through `Do`: an
 /// image is measured on the visible page box, a form is run in place.
 /// Names resolve in the page's own resources first, then in those it
 /// inherits. Decompression draws from `bytes_left`, the page's shared
-/// byte budget. Returns what the page executed and the streams' own counts;
-/// the text characters and font names met go to the sets given.
+/// byte budget. Returns what the page executed, the streams' own counts,
+/// and the forms already decoded and charged; the text characters and font
+/// names met go to the sets given.
 pub(super) fn scan_page_content(
     doc: &Document,
     page_id: ObjectId,
     unique_chars: &mut HashSet<u8>,
     used_font_names: &mut HashSet<Vec<u8>>,
     bytes_left: &mut usize,
-) -> (ExecutedContent, ContentCounts) {
+) -> (ExecutedContent, ContentCounts, ScannedForms) {
     let (state, counts) = scan_page(doc, page_id, unique_chars, used_font_names, bytes_left);
-    (state.executed(), counts)
+    let executed = state.executed();
+    let scanned_forms = ScannedForms {
+        cached: state.form_content,
+        sizes: state.decoded_form_sizes,
+    };
+    (executed, counts, scanned_forms)
 }
 
 /// What the page's content executed — from the executed-content scan
@@ -429,6 +458,9 @@ struct ContentScanState<'a> {
     /// invoked again.
     form_content: HashMap<ObjectId, Rc<FormContent>>,
     form_content_bytes: usize,
+    /// Decompressed byte length of every Form XObject already admitted and
+    /// charged to `page_bytes_left` during this scan.
+    decoded_form_sizes: HashMap<ObjectId, usize>,
 }
 
 impl<'a> ContentScanState<'a> {
@@ -478,6 +510,7 @@ impl<'a> ContentScanState<'a> {
             incomplete: false,
             form_content: HashMap::new(),
             form_content_bytes: 0,
+            decoded_form_sizes: HashMap::new(),
         }
     }
 
@@ -806,6 +839,8 @@ impl<'a> ContentScanState<'a> {
                 self.form_bytes_exceeded |= cell_state.form_bytes_exceeded;
                 self.page_bytes_left = cell_state.page_bytes_left;
                 self.page_bytes_exceeded |= cell_state.page_bytes_exceeded;
+                self.decoded_form_sizes
+                    .extend(cell_state.decoded_form_sizes);
                 self.incomplete |= cell_state.incomplete;
                 cell_state.drew_image
             }
@@ -954,6 +989,7 @@ impl<'a> ContentScanState<'a> {
                 .then_some(content);
         }
         let content = self.form_bytes_admitted(form)?;
+        self.decoded_form_sizes.insert(id, content.len());
         let doc = self.doc;
         let own = stream_resources(doc, form);
         let asked_the_invoker = Cell::new(false);
