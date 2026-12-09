@@ -66,12 +66,14 @@ pub(super) struct ExecutedContent {
 }
 
 /// Form XObjects already decoded and charged against the page's shared byte
-/// budget during `scan_page`, so `scan_xobjects_in_resources` can reuse
-/// cached bytes or decode within the already-charged length without charging
-/// the same form twice.
+/// budget during `scan_page`, plus the byte size of the page's own content
+/// streams already charged, so later passes (`scan_xobjects_in_resources`,
+/// `decoded_text_counts_with_budget`) can reuse cached bytes or stay within
+/// already-charged lengths without double-charging the shared page budget.
 pub(super) struct ScannedForms {
     cached: HashMap<ObjectId, Rc<FormContent>>,
     sizes: HashMap<ObjectId, usize>,
+    page_content_bytes: usize,
 }
 
 impl ScannedForms {
@@ -84,6 +86,13 @@ impl ScannedForms {
         }
         let &size = self.sizes.get(&id)?;
         decoded_within(stream, size).map(Cow::Owned)
+    }
+
+    /// Total bytes of the page's own content streams already decoded and
+    /// charged during `scan_page`, including one separator byte per stream
+    /// to match `Document::get_page_content_with_limit`.
+    pub(super) fn page_content_bytes(&self) -> usize {
+        self.page_content_bytes
     }
 }
 
@@ -107,6 +116,7 @@ pub(super) fn scan_page_content(
     let scanned_forms = ScannedForms {
         cached: state.form_content,
         sizes: state.decoded_form_sizes,
+        page_content_bytes: state.page_content_bytes,
     };
     (executed, counts, scanned_forms)
 }
@@ -203,6 +213,10 @@ fn scan_page<'a>(
                 break;
             };
             state.page_bytes_left = state.page_bytes_left.saturating_sub(content.len());
+            state.page_content_bytes = state
+                .page_content_bytes
+                .saturating_add(content.len())
+                .saturating_add(1);
             counts.add(scan_content_stream(
                 &content,
                 unique_chars,
@@ -461,6 +475,9 @@ struct ContentScanState<'a> {
     /// Decompressed byte length of every Form XObject already admitted and
     /// charged to `page_bytes_left` during this scan.
     decoded_form_sizes: HashMap<ObjectId, usize>,
+    /// Total decompressed bytes of the page's own content streams (plus one
+    /// separator byte per stream) already charged to `page_bytes_left`.
+    page_content_bytes: usize,
 }
 
 impl<'a> ContentScanState<'a> {
@@ -511,6 +528,7 @@ impl<'a> ContentScanState<'a> {
             form_content: HashMap::new(),
             form_content_bytes: 0,
             decoded_form_sizes: HashMap::new(),
+            page_content_bytes: 0,
         }
     }
 

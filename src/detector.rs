@@ -1013,8 +1013,14 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     let mut has_vector_text = path_ops >= 1000
         && path_ops > text_ops.saturating_mul(200)
         && (unique_alphanum_chars as usize) < VECTOR_TEXT_MIN_ALPHANUMERICS;
-    if has_vector_text {
-        let decoded = decoded_text_counts(doc, page_id);
+    if has_vector_text && !executed.page_bytes_exceeded {
+        let decoded = decoded_text_counts_with_budget(
+            doc,
+            page_id,
+            Some(&scanned_forms),
+            &mut page_bytes_left,
+            crate::extractor::content_decode::MAX_PAGE_OPERATIONS,
+        );
         has_vector_text = !(decoded.through_cid_cmap && decoded.is_page_text(path_ops));
     }
 
@@ -1249,6 +1255,7 @@ fn lookup_form(doc: &Document, resources: &lopdf::Dictionary, name: &[u8]) -> Op
 /// budgets go to the text drawn first; what lies beyond them is not
 /// counted, as the extractor would not read it either. A stream that does
 /// not parse is skipped, as the extractor skips it.
+#[cfg(test)]
 fn decoded_text_counts(doc: &Document, page_id: ObjectId) -> DecodedTextCounts {
     decoded_text_counts_within(
         doc,
@@ -1261,12 +1268,29 @@ fn decoded_text_counts(doc: &Document, page_id: ObjectId) -> DecodedTextCounts {
 /// [`decoded_text_counts`] within the budgets given: at most `max_bytes`
 /// of decompressed content and `max_operations` operators, over the page
 /// and the forms it invokes together.
+#[cfg(test)]
 fn decoded_text_counts_within(
     doc: &Document,
     page_id: ObjectId,
     max_bytes: usize,
     max_operations: usize,
 ) -> DecodedTextCounts {
+    let mut bytes_left = max_bytes;
+    decoded_text_counts_with_budget(doc, page_id, None, &mut bytes_left, max_operations)
+}
+
+/// Decoded text counts under a shared per-page byte budget. When
+/// `scanned_forms` is provided (from `scan_page_content`), page content and
+/// forms already decoded and charged during `scan_page` are reused without
+/// double-charging `bytes_left`, while any unread form draws from `bytes_left`.
+fn decoded_text_counts_with_budget(
+    doc: &Document,
+    page_id: ObjectId,
+    scanned_forms: Option<&content_scan::ScannedForms>,
+    bytes_left: &mut usize,
+    max_operations: usize,
+) -> DecodedTextCounts {
+    use std::borrow::Cow;
     use std::rc::Rc;
 
     let mut page_scope: Vec<&lopdf::Dictionary> = Vec::new();
@@ -1279,11 +1303,27 @@ fn decoded_text_counts_within(
         );
     }
     // A page whose content alone is over the budget is not read here, as
-    // the extractor does not read it.
-    let Ok(page_content) = doc.get_page_content_with_limit(page_id, max_bytes) else {
-        return DecodedTextCounts::default();
+    // the extractor does not read it. When `scan_page` already charged the
+    // page's own streams, cap this read at that already-charged length so we
+    // neither double-charge `bytes_left` nor allocate past what `scan_page`
+    // admitted.
+    let page_content = match scanned_forms {
+        Some(scanned) => {
+            let Ok(content) =
+                doc.get_page_content_with_limit(page_id, scanned.page_content_bytes())
+            else {
+                return DecodedTextCounts::default();
+            };
+            content
+        }
+        None => {
+            let Ok(content) = doc.get_page_content_with_limit(page_id, *bytes_left) else {
+                return DecodedTextCounts::default();
+            };
+            *bytes_left = bytes_left.saturating_sub(content.len());
+            content
+        }
     };
-    let mut bytes_left = max_bytes.saturating_sub(page_content.len());
     let mut operations_left = max_operations;
 
     enum Pending {
@@ -1313,7 +1353,7 @@ fn decoded_text_counts_within(
     }) = pending.pop_front()
     {
         let (content, scope) = match source {
-            Pending::Page(content) => (content, invoking_scope),
+            Pending::Page(content) => (Cow::Owned(content), invoking_scope),
             Pending::Form(id) => {
                 let Ok(Object::Stream(stream)) = doc.get_object(id) else {
                     continue;
@@ -1324,18 +1364,31 @@ fn decoded_text_counts_within(
                     _ => Vec::new(),
                 };
                 scope.extend(invoking_scope);
-                // Decompressed within what is left of the page's byte
-                // budget; a stream that fails to decode for another reason
-                // is read raw, as the page content is, if that fits too.
-                let content = match stream.decompressed_content_with_limit(bytes_left) {
-                    Ok(content) => content,
-                    Err(lopdf::Error::Decompress(
-                        lopdf::DecompressError::MemoryLimitExceeded { .. },
-                    )) => break,
-                    Err(_) if stream.content.len() > bytes_left => break,
-                    Err(_) => stream.content.clone(),
+                let content = if let Some(reused) =
+                    scanned_forms.and_then(|scanned| scanned.content(id, stream))
+                {
+                    reused
+                } else {
+                    // Decompressed within what is left of the page's byte
+                    // budget; a stream that fails to decode for another reason
+                    // is read raw, as the page content is, if that fits too.
+                    let decoded = match stream.decompressed_content_with_limit(*bytes_left) {
+                        Ok(content) => Cow::Owned(content),
+                        Err(lopdf::Error::Decompress(
+                            lopdf::DecompressError::MemoryLimitExceeded { .. },
+                        )) => {
+                            *bytes_left = 0;
+                            break;
+                        }
+                        Err(_) if stream.content.len() > *bytes_left => {
+                            *bytes_left = 0;
+                            break;
+                        }
+                        Err(_) => Cow::Borrowed(stream.content.as_slice()),
+                    };
+                    *bytes_left = bytes_left.saturating_sub(decoded.len());
+                    decoded
                 };
-                bytes_left = bytes_left.saturating_sub(content.len());
                 (content, scope)
             }
         };
@@ -5393,6 +5446,62 @@ mod tests {
             &mut cache_only,
         ));
         assert!(truncated_only);
+    }
+
+    /// `decoded_text_counts_with_budget` reuses page content and invoked forms
+    /// already charged by `scan_page_content` (even with 0 bytes left in the
+    /// shared budget), and bounds any unread form against the remaining shared
+    /// budget rather than starting a fresh 64 MiB budget.
+    #[test]
+    fn decoded_text_counts_shares_page_decode_budget() {
+        let (doc, page_id) = cid_text_over_vector_art(
+            &CID_TEXT_LINES,
+            400,
+            false,
+            CidTextLayout::FormThenLargerForm,
+        );
+        let page_content = doc.get_page_content(page_id);
+        let forms = form_streams(&doc);
+        let total_form_bytes: usize = forms.iter().map(|s| s.content.len()).sum();
+
+        // Spend the entire budget in `scan_page_content` so `bytes_left == 0`.
+        // `decoded_text_counts_with_budget` must still decode the already-read
+        // page + forms without double-charging `bytes_left`.
+        let mut bytes_left = page_content.len() + total_form_bytes;
+        let (_executed, _counts, scanned_forms) = content_scan::scan_page_content(
+            &doc,
+            page_id,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            &mut bytes_left,
+        );
+        let remaining_after_scan = bytes_left;
+        let decoded = decoded_text_counts_with_budget(
+            &doc,
+            page_id,
+            Some(&scanned_forms),
+            &mut bytes_left,
+            crate::extractor::content_decode::MAX_PAGE_OPERATIONS,
+        );
+        assert!(decoded.through_cid_cmap);
+        assert_eq!(decoded.alphanumerics, 106);
+        assert_eq!(
+            bytes_left, remaining_after_scan,
+            "already-scanned page and forms must not charge bytes_left a second time"
+        );
+
+        // Without `scanned_forms`, a tight remaining budget bounds form decode
+        // and updates `bytes_left` instead of granting a fresh 64 MiB budget.
+        let mut small_budget = page_content.len();
+        let bounded = decoded_text_counts_with_budget(
+            &doc,
+            page_id,
+            None,
+            &mut small_budget,
+            crate::extractor::content_decode::MAX_PAGE_OPERATIONS,
+        );
+        assert_eq!(bounded, DecodedTextCounts::default());
+        assert_eq!(small_budget, 0);
     }
 
     /// Build a single-page PDF with a chain of `chain_len` nested Form XObjects
