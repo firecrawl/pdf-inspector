@@ -7,6 +7,20 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## Unreleased
+
+### Fixed
+
+- Parentheses in Arabic and Hebrew text from PDFs made with InDesign's
+  Middle Eastern edition are no longer swapped. These files showed
+  `الفقرة )1( و)2(` where the document reads `الفقرة (1) و(2)`; the
+  brackets now come out the right way round. PDFs that already draw their
+  brackets mirrored are unchanged, apart from the wrapped-bracket case
+  under Known limitations. The choice is made per page: a page is
+  read as storing brackets by their role only when more of its bracket
+  pairs read `)…(` on screen than `(…)`
+  ([firecrawl/firecrawl#5931](https://github.com/firecrawl/firecrawl/issues/5931)).
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.
