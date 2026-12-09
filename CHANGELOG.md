@@ -7,6 +7,21 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## [Unreleased]
+
+### Fixed
+
+- Right-to-left word fragments (the Arabic definite article "al" and
+  similar prefixes) rendered slightly raised beside a word are fused into
+  their anchor instead of being emitted as a separate `<sup>`/`<sub>`.
+- RTL fragment glyphs are fused in logical reading order (right-to-left),
+  not screen order, so multi-glyph fragments such as "بسم" fuse as "بسم"
+  instead of backwards "مسب". Fragment fusion is restricted to short
+  word-fragment shapes (≤3 glyphs) so raised Arabic/Hebrew annotations are
+  not flattened into the anchor.
+- `المادة` now reads as one searchable word instead of splitting
+  into "ال" + "مادة" and detaching "ال" into `<sup>ال</sup>`.
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.
