@@ -39,9 +39,10 @@ pub(crate) fn rebuild_short_xref_entries(buf: &[u8]) -> Option<Vec<u8>> {
     // rebuilding an older classic chain behind it would resurrect a stale
     // revision. Stop there and leave the file to lopdf.
     //
-    // The table and entry budgets are shared across every candidate, so a
-    // crafted tail cannot multiply the work by planting many pointers.
-    let mut budget = ChainBudget::default();
+    // The table, entry, and emitted-byte budgets are shared across every
+    // candidate, so a malformed tail cannot multiply the work by planting
+    // many pointers.
+    let mut budget = ChainBudget::for_input(buf.len());
     let mut parsed = None;
     for start in startxref_candidates(buf) {
         match parse_xref_chain(buf, start, &mut budget) {
@@ -53,7 +54,7 @@ pub(crate) fn rebuild_short_xref_entries(buf: &[u8]) -> Option<Vec<u8>> {
             ChainOutcome::Garbage => continue,
         }
     }
-    let (tables, total_entries, saw_short) = parsed?;
+    let (tables, estimated_append, saw_short) = parsed?;
     // The first chain that parses is the document's answer: when it is
     // already conforming there is nothing to repair, and an older pointer
     // behind it (a previous incremental save) must not be resurrected.
@@ -61,7 +62,16 @@ pub(crate) fn rebuild_short_xref_entries(buf: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut out = Vec::with_capacity(buf.len() + 64 + total_entries * 20);
+    let max_out_len = buf.len().saturating_add(max_appended_bytes(buf.len()));
+    let initial_cap = buf
+        .len()
+        .saturating_add(64)
+        .saturating_add(estimated_append);
+    if initial_cap > max_out_len {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(initial_cap);
     out.extend_from_slice(buf);
     if !out.ends_with(b"\n") {
         out.push(b'\n');
@@ -89,12 +99,18 @@ pub(crate) fn rebuild_short_xref_entries(buf: &[u8]) -> Option<Vec<u8>> {
             }
         }
         out.extend_from_slice(b"trailer\n");
-        out.extend_from_slice(&rewrite_trailer_prev(&table.trailer, prev_rebuilt));
+        write_trailer_with_prev(&mut out, table.trailer, prev_rebuilt);
         out.push(b'\n');
+        if out.len() > max_out_len {
+            return None;
+        }
         prev_rebuilt = Some(pos);
     }
     let newest = prev_rebuilt?;
     out.extend_from_slice(format!("startxref\n{newest}\n%%EOF\n").as_bytes());
+    if out.len() > max_out_len {
+        return None;
+    }
     Some(out)
 }
 
@@ -109,10 +125,12 @@ struct ClassicXrefSection {
     entries: Vec<ClassicXrefEntry>,
 }
 
-struct ClassicXrefTable {
+struct ClassicXrefTable<'a> {
     sections: Vec<ClassicXrefSection>,
     /// Raw bytes of the trailer dictionary, `<<` through `>>` inclusive.
-    trailer: Vec<u8>,
+    trailer: &'a [u8],
+    /// Byte range `[start, end)` of this table (`xref` through trailer `>>`) in `buf`.
+    span: (usize, usize),
     prev: Option<usize>,
     has_short_entries: bool,
 }
@@ -167,52 +185,104 @@ fn startxref_candidates(buf: &[u8]) -> impl Iterator<Item = usize> + '_ {
         None
     })
 }
-/// Work budget shared by every chain a single repair attempts.
+/// Most tables walked across a single repair attempt (`startxref` → `/Prev`).
+const MAX_CHAIN_TABLES: usize = 64;
+
+/// Most entries accepted across all tables in a single repair attempt.
+const MAX_CHAIN_ENTRIES: usize = 5_000_000;
+
+/// Maximum nesting depth of dictionaries, arrays, or literal-string
+/// parentheses tolerated inside a trailer dictionary.
+const MAX_TRAILER_DEPTH: usize = 32;
+
+/// Upper bound on bytes `rebuild_short_xref_entries` may append after the
+/// original buffer: a small multiple of the input length plus fixed slack for
+/// tiny files and table framing.
+fn max_appended_bytes(input_len: usize) -> usize {
+    input_len.saturating_mul(2).saturating_add(4096)
+}
+
+/// Work and output budget shared by every chain a single repair attempts.
 struct ChainBudget {
     tables: usize,
     entries: usize,
+    emit_bytes: usize,
 }
 
-impl Default for ChainBudget {
-    fn default() -> Self {
+impl ChainBudget {
+    fn for_input(input_len: usize) -> Self {
         Self {
-            tables: 64,
-            entries: 5_000_000,
+            tables: MAX_CHAIN_TABLES,
+            entries: MAX_CHAIN_ENTRIES,
+            emit_bytes: max_appended_bytes(input_len).saturating_sub(64),
         }
     }
 }
 
-enum ChainOutcome {
-    /// Tables newest first, total entry count, whether any has 19-byte entries.
-    Parsed((Vec<ClassicXrefTable>, usize, bool)),
+enum ChainOutcome<'a> {
+    /// Tables newest first, estimated appended byte count, whether any has 19-byte entries.
+    Parsed((Vec<ClassicXrefTable<'a>>, usize, bool)),
     /// The pointer names a cross-reference structure this repair does not
     /// handle (xref stream, hybrid file, a classic table it cannot fully
-    /// parse, or a chain over budget). The document's current revision lives
-    /// there, so no older pointer may be tried.
+    /// parse, overlapping tables, or a chain over budget). The document's
+    /// current revision lives there, so no older pointer may be tried.
     Unsupported,
     /// The pointer lands on bytes that are no cross-reference structure at
     /// all; an earlier pointer may still be valid.
     Garbage,
 }
 
+fn decimal_digits(mut n: u64) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Upper bound on the bytes `rebuild_short_xref_entries` appends for one
+/// classic table, including `/Prev` digit expansion.
+fn estimate_table_emit_bytes(table: &ClassicXrefTable<'_>) -> usize {
+    // "xref\n" (5) + "trailer\n" (8) + "\n" (1) + up to 20 bytes for /Prev growth
+    let mut bytes: usize = 5 + 8 + 1 + 20;
+    for section in &table.sections {
+        let header_len =
+            decimal_digits(section.start) + 1 + decimal_digits(section.entries.len() as u64) + 1;
+        bytes = bytes
+            .saturating_add(header_len)
+            .saturating_add(section.entries.len().saturating_mul(20));
+    }
+    bytes.saturating_add(table.trailer.len())
+}
+
 /// Walks the `startxref` → `/Prev` chain from `start`.
-fn parse_xref_chain(buf: &[u8], start: usize, budget: &mut ChainBudget) -> ChainOutcome {
-    let mut tables: Vec<ClassicXrefTable> = Vec::new();
+fn parse_xref_chain<'a>(buf: &'a [u8], start: usize, budget: &mut ChainBudget) -> ChainOutcome<'a> {
+    let mut tables: Vec<ClassicXrefTable<'a>> = Vec::new();
     let mut seen = HashSet::new();
     let mut next = Some(start);
     let mut saw_short = false;
-    let mut total_entries = 0usize;
+    let mut estimated_append = 0usize;
     while let Some(off) = next {
         if budget.tables == 0 || !seen.insert(off) {
             return ChainOutcome::Unsupported;
         }
-        let table = match parse_classic_xref_table(buf, off) {
+        let table = match parse_classic_xref_table(buf, off, budget.entries) {
             TableOutcome::Table(table) => table,
             TableOutcome::Unsupported => return ChainOutcome::Unsupported,
             // Garbage behind a /Prev is a broken chain, not a broken pointer.
             TableOutcome::Garbage if tables.is_empty() => return ChainOutcome::Garbage,
             TableOutcome::Garbage => return ChainOutcome::Unsupported,
         };
+        // Classic xref tables in a valid chain occupy disjoint byte ranges.
+        // An overlapping span (such as a `/Prev` pointing inside another
+        // trailer dictionary) would re-emit shared bytes on every hop.
+        if tables
+            .iter()
+            .any(|prev| table.span.0 < prev.span.1 && prev.span.0 < table.span.1)
+        {
+            return ChainOutcome::Unsupported;
+        }
         // Only real tables draw on the budget: a pointer that lands on
         // garbage is rejected in a few bytes and must not be able to starve
         // the valid pointer behind it.
@@ -222,12 +292,17 @@ fn parse_xref_chain(buf: &[u8], start: usize, budget: &mut ChainBudget) -> Chain
             return ChainOutcome::Unsupported;
         }
         budget.entries -= entries;
-        total_entries += entries;
+        let emit_bytes = estimate_table_emit_bytes(&table);
+        if emit_bytes > budget.emit_bytes {
+            return ChainOutcome::Unsupported;
+        }
+        budget.emit_bytes -= emit_bytes;
+        estimated_append = estimated_append.saturating_add(emit_bytes);
         saw_short |= table.has_short_entries;
         next = table.prev;
         tables.push(table);
     }
-    ChainOutcome::Parsed((tables, total_entries, saw_short))
+    ChainOutcome::Parsed((tables, estimated_append, saw_short))
 }
 
 /// Whether the token at `pos` is the first thing on its line, allowing
@@ -263,8 +338,8 @@ fn parse_uint<T: std::str::FromStr>(buf: &[u8], pos: usize) -> Option<(T, usize)
     Some((value, end))
 }
 
-enum TableOutcome {
-    Table(ClassicXrefTable),
+enum TableOutcome<'a> {
+    Table(ClassicXrefTable<'a>),
     Unsupported,
     Garbage,
 }
@@ -285,8 +360,8 @@ enum TableOutcome {
 /// that are neither are `Garbage`. The cost of being wrong in this
 /// direction is a file that stays unrepaired, exactly as it is today; the
 /// cost in the other direction is wrong output.
-fn parse_classic_xref_table(buf: &[u8], off: usize) -> TableOutcome {
-    let Some(table) = parse_classic_xref_table_inner(buf, off) else {
+fn parse_classic_xref_table(buf: &[u8], off: usize, max_entries: usize) -> TableOutcome<'_> {
+    let Some(table) = parse_classic_xref_table_inner(buf, off, max_entries) else {
         // Bounded skips keep every rejected candidate O(1), so many bogus
         // pointers cannot make the repair re-scan a long run each time. A
         // target buried under more whitespace than the bound is undecidable
@@ -381,8 +456,13 @@ fn classify_indirect_object_header(buf: &[u8], pos: usize) -> HeaderScan {
     }
 }
 
-fn parse_classic_xref_table_inner(buf: &[u8], off: usize) -> Option<ClassicXrefTable> {
-    let mut pos = skip_ws_bounded(buf, off, POINTER_TARGET_SLACK)?;
+fn parse_classic_xref_table_inner(
+    buf: &[u8],
+    off: usize,
+    max_entries: usize,
+) -> Option<ClassicXrefTable<'_>> {
+    let table_start = skip_ws_bounded(buf, off, POINTER_TARGET_SLACK)?;
+    let mut pos = table_start;
     if !buf[pos..].starts_with(b"xref") {
         return None;
     }
@@ -390,6 +470,7 @@ fn parse_classic_xref_table_inner(buf: &[u8], off: usize) -> Option<ClassicXrefT
 
     let mut sections = Vec::new();
     let mut has_short_entries = false;
+    let mut remaining_entries = max_entries;
     loop {
         if buf[pos..].starts_with(b"trailer") {
             break;
@@ -401,6 +482,10 @@ fn parse_classic_xref_table_inner(buf: &[u8], off: usize) -> Option<ClassicXrefT
         }
         let (count, after_count): (usize, usize) = parse_uint(buf, sep)?;
         pos = skip_ws(buf, after_count);
+        if count > remaining_entries || count > buf.len().saturating_sub(pos) / 19 {
+            return None;
+        }
+        remaining_entries -= count;
 
         let mut entries = Vec::with_capacity(count.min(1 << 16));
         for _ in 0..count {
@@ -451,15 +536,15 @@ fn parse_classic_xref_table_inner(buf: &[u8], off: usize) -> Option<ClassicXrefT
 
     pos = skip_ws(buf, pos + b"trailer".len());
     let (dict_start, dict_end) = pdf_dictionary_span(buf, pos)?;
-    let trailer = buf[dict_start..dict_end].to_vec();
-    if find_dict_key(&trailer, b"/XRefStm").is_some() {
+    let trailer = &buf[dict_start..dict_end];
+    if find_dict_key(trailer, b"/XRefStm").is_some() {
         // Hybrid-reference file: the real entries live in a stream we do
         // not rebuild; leave it to lopdf as-is.
         return None;
     }
-    let prev = match find_dict_key(&trailer, b"/Prev") {
+    let prev = match find_dict_key(trailer, b"/Prev") {
         Some(value_pos) => {
-            let (prev, _): (usize, usize) = parse_uint(&trailer, value_pos)?;
+            let (prev, _): (usize, usize) = parse_uint(trailer, value_pos)?;
             if prev >= buf.len() {
                 return None;
             }
@@ -471,16 +556,21 @@ fn parse_classic_xref_table_inner(buf: &[u8], off: usize) -> Option<ClassicXrefT
     Some(ClassicXrefTable {
         sections,
         trailer,
+        span: (table_start, dict_end),
         prev,
         has_short_entries,
     })
 }
 
 /// Span `[start, end)` of the dictionary beginning at `pos` (which must be
-/// `<<`), honouring nested dictionaries and skipping literal strings, hex
-/// strings and `%` comments so a `>>` inside any of those does not end it
-/// early.
+/// `<<`), honouring nested dictionaries up to `MAX_TRAILER_DEPTH` and skipping
+/// literal strings, hex strings and `%` comments so a `>>` inside any of those
+/// does not end it early.
 fn pdf_dictionary_span(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    pdf_dictionary_span_bounded(buf, pos, MAX_TRAILER_DEPTH)
+}
+
+fn pdf_dictionary_span_bounded(buf: &[u8], pos: usize, max_depth: usize) -> Option<(usize, usize)> {
     if !buf[pos..].starts_with(b"<<") {
         return None;
     }
@@ -490,6 +580,9 @@ fn pdf_dictionary_span(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
         match buf[i] {
             b'<' if buf[i..].starts_with(b"<<") => {
                 depth += 1;
+                if depth > max_depth {
+                    return None;
+                }
                 i += 2;
             }
             b'>' if buf[i..].starts_with(b">>") => {
@@ -509,7 +602,7 @@ fn pdf_dictionary_span(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
 }
 
 /// End of the literal string opening at `pos` (`(`), honouring `\` escapes
-/// and balanced nested parentheses.
+/// and balanced nested parentheses up to `MAX_TRAILER_DEPTH`.
 fn skip_literal_string(buf: &[u8], pos: usize) -> Option<usize> {
     let mut nest = 0usize;
     let mut i = pos;
@@ -517,7 +610,12 @@ fn skip_literal_string(buf: &[u8], pos: usize) -> Option<usize> {
         i += 1;
         match buf.get(i)? {
             b'\\' => i += 1,
-            b'(' => nest += 1,
+            b'(' => {
+                nest += 1;
+                if nest > MAX_TRAILER_DEPTH {
+                    return None;
+                }
+            }
             b')' if nest == 0 => return Some(i + 1),
             b')' => nest -= 1,
             _ => {}
@@ -580,12 +678,14 @@ fn pdf_token_end(buf: &[u8], mut pos: usize) -> usize {
 /// reference. `None` for malformed input or nesting deeper than a sane
 /// trailer ever needs.
 fn skip_pdf_object(buf: &[u8], pos: usize, depth: usize) -> Option<usize> {
-    const MAX_DEPTH: usize = 32;
-    if depth > MAX_DEPTH {
+    if depth > MAX_TRAILER_DEPTH {
         return None;
     }
     match *buf.get(pos)? {
-        b'<' if buf[pos..].starts_with(b"<<") => pdf_dictionary_span(buf, pos).map(|(_, end)| end),
+        b'<' if buf[pos..].starts_with(b"<<") => {
+            pdf_dictionary_span_bounded(buf, pos, MAX_TRAILER_DEPTH.saturating_sub(depth))
+                .map(|(_, end)| end)
+        }
         b'<' => skip_hex_string(buf, pos),
         b'(' => skip_literal_string(buf, pos),
         b'/' => Some(pdf_token_end(buf, pos + 1)),
@@ -649,24 +749,30 @@ fn find_dict_key(dict: &[u8], key: &[u8]) -> Option<usize> {
     }
 }
 
-/// Copy of `trailer` with its `/Prev` value replaced by `new_prev`; when the
-/// trailer has no `/Prev`, or `new_prev` is `None`, the bytes are unchanged.
-fn rewrite_trailer_prev(trailer: &[u8], new_prev: Option<usize>) -> Vec<u8> {
+/// Writes `trailer` into `out` with its `/Prev` value replaced by `new_prev`;
+/// when the trailer has no `/Prev`, or `new_prev` is `None`, the bytes are
+/// copied unchanged.
+fn write_trailer_with_prev(out: &mut Vec<u8>, trailer: &[u8], new_prev: Option<usize>) {
     let (Some(value_pos), Some(new_prev)) = (find_dict_key(trailer, b"/Prev"), new_prev) else {
-        return trailer.to_vec();
+        out.extend_from_slice(trailer);
+        return;
     };
     let value_end = skip_digits(trailer, value_pos);
-    let mut out = Vec::with_capacity(trailer.len() + 8);
     out.extend_from_slice(&trailer[..value_pos]);
     out.extend_from_slice(new_prev.to_string().as_bytes());
     out.extend_from_slice(&trailer[value_end..]);
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::load_document_from_mem;
+
+    fn rewrite_trailer_prev(trailer: &[u8], new_prev: Option<usize>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(trailer.len() + 8);
+        write_trailer_with_prev(&mut out, trailer, new_prev);
+        out
+    }
 
     /// Minimal one-page PDF whose classic xref entries use `term` as their
     /// terminator; `prev_chain` adds an incremental update whose trailer
@@ -985,5 +1091,194 @@ mod tests {
             rebuild_short_xref_entries(&repaired).is_none(),
             "rebuilt output is conforming"
         );
+    }
+
+    /// Builds a PDF buffer where `depth` classic xref tables are nested inside
+    /// each other's trailer dictionaries (`<< /Prev ... /Inner << ... >> >>` or
+    /// `<< /Prev ... /Inner (...) >>`) with `pad_bytes` of padding in the
+    /// innermost trailer.
+    fn nested_trailer_pdf(depth: usize, pad_bytes: usize, use_literal_string: bool) -> Vec<u8> {
+        let mut buf = b"%PDF-1.7\n".to_vec();
+        let mut prev_placeholder_positions = Vec::with_capacity(depth);
+        let mut table_offsets = Vec::with_capacity(depth);
+
+        for level in 0..depth {
+            let table_off = buf.len();
+            table_offsets.push(table_off);
+            buf.extend_from_slice(b"xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 ");
+            if level + 1 < depth {
+                buf.extend_from_slice(b"/Prev ");
+                let pos = buf.len();
+                prev_placeholder_positions.push(pos);
+                buf.extend_from_slice(b"0000000000 ");
+                if use_literal_string {
+                    buf.extend_from_slice(b"/A (");
+                } else {
+                    buf.extend_from_slice(b"/A << ");
+                }
+            } else {
+                buf.extend_from_slice(b"/Pad (");
+                buf.extend(std::iter::repeat_n(b'A', pad_bytes));
+                buf.extend_from_slice(b") >>");
+            }
+        }
+        for _ in 0..depth.saturating_sub(1) {
+            if use_literal_string {
+                buf.extend_from_slice(b") >>");
+            } else {
+                buf.extend_from_slice(b" >> >>");
+            }
+        }
+        for (i, pos) in prev_placeholder_positions.into_iter().enumerate() {
+            let target = format!("{:010}", table_offsets[i + 1]);
+            buf[pos..pos + 10].copy_from_slice(target.as_bytes());
+        }
+        buf.extend_from_slice(format!("\nstartxref\n{}\n%%EOF\n", table_offsets[0]).as_bytes());
+        buf
+    }
+
+    #[test]
+    fn nested_trailers_in_dicts_are_rejected() {
+        for depth in [2, 8, 64] {
+            let doc = nested_trailer_pdf(depth, 16 * 1024, false);
+            assert!(
+                rebuild_short_xref_entries(&doc).is_none(),
+                "nested dict trailers of depth {depth} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_trailers_in_literal_strings_are_rejected() {
+        for depth in [2, 8, 64] {
+            let doc = nested_trailer_pdf(depth, 16 * 1024, true);
+            assert!(
+                rebuild_short_xref_entries(&doc).is_none(),
+                "nested literal-string trailers of depth {depth} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_nested_trailer_dictionary_is_rejected() {
+        let make_nested_dict = |depth: usize| -> Vec<u8> {
+            let mut d = Vec::new();
+            for _ in 0..depth {
+                d.extend_from_slice(b"<< /A ");
+            }
+            d.extend_from_slice(b"1");
+            for _ in 0..depth {
+                d.extend_from_slice(b" >>");
+            }
+            d
+        };
+
+        let at_limit = make_nested_dict(MAX_TRAILER_DEPTH);
+        assert_eq!(pdf_dictionary_span(&at_limit, 0), Some((0, at_limit.len())));
+
+        let over_limit = make_nested_dict(MAX_TRAILER_DEPTH + 1);
+        assert_eq!(pdf_dictionary_span(&over_limit, 0), None);
+
+        let mut doc = b"%PDF-1.7\n".to_vec();
+        let xref = doc.len();
+        doc.extend_from_slice(b"xref\n0 1\n0000000000 65535 f\ntrailer\n");
+        doc.extend_from_slice(&over_limit);
+        doc.extend_from_slice(format!("\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        assert!(rebuild_short_xref_entries(&doc).is_none());
+    }
+
+    #[test]
+    fn deeply_nested_literal_string_in_trailer_is_rejected() {
+        let make_nested_str = |nest: usize| -> Vec<u8> {
+            let mut d = b"<< /A (".to_vec();
+            d.extend(std::iter::repeat_n(b'(', nest));
+            d.extend(std::iter::repeat_n(b')', nest));
+            d.extend_from_slice(b") >>");
+            d
+        };
+
+        let at_limit = make_nested_str(MAX_TRAILER_DEPTH);
+        assert_eq!(pdf_dictionary_span(&at_limit, 0), Some((0, at_limit.len())));
+
+        let over_limit = make_nested_str(MAX_TRAILER_DEPTH + 1);
+        assert_eq!(pdf_dictionary_span(&over_limit, 0), None);
+    }
+
+    #[test]
+    fn overlapping_tables_stop_without_resurrecting_earlier_startxref() {
+        let mut doc = synthetic_pdf_with_xref_terminator("\n", false);
+        let t0 = doc.len();
+        doc.extend_from_slice(b"xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 /Prev ");
+        let outer_prev_pos = doc.len();
+        doc.extend_from_slice(b"0000000000 /A (");
+        let t1 = doc.len();
+        doc.extend_from_slice(b"xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>) >>\n");
+        let t1_str = format!("{t1:010}");
+        doc[outer_prev_pos..outer_prev_pos + 10].copy_from_slice(t1_str.as_bytes());
+        doc.extend_from_slice(format!("startxref\n{t0}\n%%EOF\n").as_bytes());
+
+        // The newer chain is overlapping (Unsupported), so the older valid
+        // chain before it must not be resurrected.
+        assert!(rebuild_short_xref_entries(&doc).is_none());
+    }
+
+    #[test]
+    fn emit_byte_budget_rejects_chain_above_cap() {
+        let doc = synthetic_pdf_with_xref_terminator("\n", true);
+        let start = startxref_candidates(&doc).next().expect("startxref");
+        let mut tight_budget = ChainBudget {
+            tables: MAX_CHAIN_TABLES,
+            entries: MAX_CHAIN_ENTRIES,
+            emit_bytes: 10,
+        };
+        assert!(matches!(
+            parse_xref_chain(&doc, start, &mut tight_budget),
+            ChainOutcome::Unsupported
+        ));
+    }
+
+    #[test]
+    fn valid_multi_revision_chain_stays_within_bounds() {
+        let mut doc = synthetic_pdf_with_xref_terminator("\n", true);
+        let mut prev_xref = startxref_candidates(&doc).next().expect("startxref");
+        for rev in 0..4 {
+            let obj_off = doc.len();
+            doc.extend_from_slice(
+                format!(
+                    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} 300] >>\nendobj\n",
+                    310 + rev
+                )
+                .as_bytes(),
+            );
+            let xref_off = doc.len();
+            doc.extend_from_slice(
+                format!(
+                    "xref\n3 1\n{obj_off:010} 00000 n\ntrailer\n<< /Size 4 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            prev_xref = xref_off;
+        }
+        let repaired = rebuild_short_xref_entries(&doc).expect("valid chain should repair");
+        assert!(repaired.len() <= doc.len() + max_appended_bytes(doc.len()));
+        let (_, pages) = load_document_from_mem(&doc).expect("loads through the repair path");
+        assert_eq!(pages, 1);
+    }
+
+    #[test]
+    fn chain_exceeding_max_tables_is_rejected() {
+        let mut doc = synthetic_pdf_with_xref_terminator("\n", false);
+        let mut prev_xref = startxref_candidates(&doc).next().expect("startxref");
+        for _ in 0..MAX_CHAIN_TABLES {
+            let xref_off = doc.len();
+            doc.extend_from_slice(
+                format!(
+                    "xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 4 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            prev_xref = xref_off;
+        }
+        assert!(rebuild_short_xref_entries(&doc).is_none());
     }
 }
