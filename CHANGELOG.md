@@ -11,10 +11,6 @@ version and date. Earlier releases are described in their
 
 ### Fixed
 
-- AcroForm field names and text or choice values are decoded as PDF text
-  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
-  text instead of its raw bytes with a NUL before every ASCII letter and
-  U+FFFD for the mark and each non-ASCII byte.
 - Justified Arabic text from PDFs whose ToUnicode map reads the kashida
   (tatweel) glyph as U+FFFD, as InDesign writes it, no longer shows a
   replacement character for every stretch in a word (`الش���خصية` is now
@@ -34,6 +30,18 @@ version and date. Earlier releases are described in their
   page-detection mode does not apply it; a malformed string of an odd
   number of bytes is read a byte at a time, so its kashidas are dropped only
   when no byte is read and the string falls back to pairs.
+
+## [1.27.2] - 2026-12-03
+
+Changes since 1.27.1.
+
+### Fixed
+
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte
+  ([#694](https://github.com/firecrawl/pdf-inspector/pull/694)).
 
 ## [1.27.1] - 2026-11-24
 

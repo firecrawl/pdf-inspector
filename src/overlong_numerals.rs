@@ -343,30 +343,44 @@ fn object_stream_members(
 ) -> Option<BTreeMap<u32, Range<usize>>> {
     let first: usize = dict.get(b"First").ok()?.as_i64().ok()?.try_into().ok()?;
     let header = std::str::from_utf8(content.get(..first)?).ok()?;
-    let numbers: Vec<u32> = header
-        .split_whitespace()
-        .map(|number| number.parse().ok())
-        .collect::<Option<_>>()?;
-    let (pairs, _) = numbers.as_chunks::<2>();
-    let mut starts: Vec<usize> = pairs.iter().map(|pair| first + pair[1] as usize).collect();
-    starts.sort_unstable();
+    // Every distinct object occupies at least one byte after `first`, so a
+    // well-formed header cannot list more members than the body has bytes.
+    let max_members = content.len() - first;
+    let mut entries: Vec<(u32, usize, usize)> = Vec::new();
+    let mut pair_count = 0usize;
+    let mut tokens = header.split_whitespace();
+    while let Some(id_tok) = tokens.next() {
+        let id: u32 = id_tok.parse().ok()?;
+        let Some(offset_tok) = tokens.next() else {
+            break;
+        };
+        let offset: u32 = offset_tok.parse().ok()?;
+        pair_count += 1;
+        if pair_count > max_members {
+            return None;
+        }
+        if let Some(start) = first.checked_add(offset as usize) {
+            if start < content.len() {
+                entries.push((id, start, 0));
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_unstable_by_key(|&i| entries[i].1);
+    let mut next_start = content.len();
+    let mut prev_start = content.len();
+    for &idx in order.iter().rev() {
+        let start = entries[idx].1;
+        if start < prev_start {
+            next_start = prev_start;
+            prev_start = start;
+        }
+        entries[idx].2 = next_start.min(start.saturating_add(MAX_OBJECT_SPAN));
+    }
     Some(
-        pairs
-            .iter()
-            .filter_map(|pair| {
-                let start = first + pair[1] as usize;
-                if start >= content.len() {
-                    return None;
-                }
-                let end = starts
-                    .iter()
-                    .find(|next| **next > start)
-                    .copied()
-                    .unwrap_or(content.len())
-                    .min(content.len())
-                    .min(start + MAX_OBJECT_SPAN);
-                Some((pair[0], start..end))
-            })
+        entries
+            .into_iter()
+            .map(|(id, start, end)| (id, start..end))
             .collect(),
     )
 }
@@ -1264,5 +1278,102 @@ mod tests {
         let bytes = pdf_with_objects(&[&pattern]);
         let doc = Document::load_mem(&bytes).unwrap();
         assert!(saturate_overlong_bbox_numerals(&bytes, &doc).is_none());
+    }
+
+    #[test]
+    fn object_stream_members_computes_spans_in_one_pass() {
+        let mut dict = lopdf::Dictionary::new();
+        // Unsorted offsets, shared start offset (10 and 11 both at +5),
+        // duplicate object number (12 overwritten by later offset), and
+        // an out-of-bounds offset (99 at +500).
+        let header = b"10 5 12 12 11 5 13 0 12 15 99 500 ";
+        let first = header.len();
+        dict.set("First", Object::Integer(first as i64));
+        let mut content = header.to_vec();
+        content.extend_from_slice(&[b' '; 20]);
+
+        let members = object_stream_members(&dict, &content).unwrap();
+        assert_eq!(members.get(&13), Some(&(first..(first + 5))));
+        assert_eq!(members.get(&10), Some(&((first + 5)..(first + 12))));
+        assert_eq!(members.get(&11), Some(&((first + 5)..(first + 12))));
+        assert_eq!(members.get(&12), Some(&((first + 15)..(first + 20))));
+        assert_eq!(members.get(&99), None);
+
+        // A single member larger than MAX_OBJECT_SPAN is clamped to MAX_OBJECT_SPAN.
+        let header = b"7 0 ";
+        let first = header.len();
+        dict.set("First", Object::Integer(first as i64));
+        let mut large = header.to_vec();
+        large.resize(first + MAX_OBJECT_SPAN + 128, b' ');
+        let members = object_stream_members(&dict, &large).unwrap();
+        assert_eq!(members.get(&7), Some(&(first..(first + MAX_OBJECT_SPAN))));
+    }
+
+    #[test]
+    fn object_stream_members_caps_count_to_body_length() {
+        let mut dict = lopdf::Dictionary::new();
+        // Exact boundary: 3 members for a 3-byte body succeeds.
+        let header = b"1 0 2 1 3 2 ";
+        let first = header.len();
+        dict.set("First", Object::Integer(first as i64));
+        let mut content = header.to_vec();
+        content.extend_from_slice(b"0 1");
+        let members = object_stream_members(&dict, &content).unwrap();
+        assert_eq!(members.len(), 3);
+
+        // One more member than the body has bytes is rejected.
+        let header = b"1 0 2 0 3 0 4 0 ";
+        let first = header.len();
+        dict.set("First", Object::Integer(first as i64));
+        let mut content = header.to_vec();
+        content.extend_from_slice(b"0 1");
+        assert!(object_stream_members(&dict, &content).is_none());
+
+        // Empty body with a non-empty header is rejected; empty header is empty.
+        let header = b"1 0 ";
+        dict.set("First", Object::Integer(header.len() as i64));
+        assert!(object_stream_members(&dict, header).is_none());
+        dict.set("First", Object::Integer(0));
+        assert_eq!(object_stream_members(&dict, b""), Some(BTreeMap::new()));
+    }
+
+    #[test]
+    fn object_stream_members_handles_many_members_without_quadratic_scan() {
+        use std::fmt::Write;
+        let count = 50_000usize;
+        let mut header = String::with_capacity(count * 12);
+        for i in 0..count {
+            let _ = write!(header, "{} {} ", i + 1, i * 2);
+        }
+        let first = header.len();
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("First", Object::Integer(first as i64));
+        let mut content = header.into_bytes();
+        content.resize(first + count * 2, b'0');
+
+        let members = object_stream_members(&dict, &content).unwrap();
+        assert_eq!(members.len(), count);
+        assert_eq!(members.get(&1), Some(&(first..(first + 2))));
+        assert_eq!(
+            members.get(&(count as u32)),
+            Some(&((first + (count - 1) * 2)..(first + count * 2)))
+        );
+
+        // Identical offsets are also resolved in one pass rather than scanning
+        // past all equal entries for every member.
+        let mut same_header = String::with_capacity(count * 8);
+        for i in 0..count {
+            let _ = write!(same_header, "{} 0 ", i + 1);
+        }
+        let first = same_header.len();
+        dict.set("First", Object::Integer(first as i64));
+        let mut same_content = same_header.into_bytes();
+        same_content.resize(first + count, b'0');
+
+        let members = object_stream_members(&dict, &same_content).unwrap();
+        assert_eq!(members.len(), count);
+        let expected_end = (first + count).min(first + MAX_OBJECT_SPAN);
+        assert_eq!(members.get(&1), Some(&(first..expected_end)));
+        assert_eq!(members.get(&(count as u32)), Some(&(first..expected_end)));
     }
 }
