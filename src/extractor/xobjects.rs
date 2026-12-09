@@ -24,7 +24,7 @@ use super::word_gaps::{
 };
 use super::{get_number, image_bbox_from_ctm, multiply_matrices};
 
-const MAX_FORM_XOBJECT_DEPTH: u8 = 5;
+pub(crate) const MAX_FORM_XOBJECT_DEPTH: u8 = 5;
 
 /// Upper bound on Form XObject invocations during a single page extraction.
 /// Depth alone is not enough: an acyclic DAG where each form invokes the next

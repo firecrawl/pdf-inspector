@@ -11,10 +11,6 @@ version and date. Earlier releases are described in their
 
 ### Fixed
 
-- AcroForm field names and text or choice values are decoded as PDF text
-  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
-  text instead of its raw bytes with a NUL before every ASCII letter and
-  U+FFFD for the mark and each non-ASCII byte.
 - Parentheses in Arabic and Hebrew text from PDFs made with InDesign's
   Middle Eastern edition are no longer swapped. These files showed
   `الفقرة )1( و)2(` where the document reads `الفقرة (1) و(2)`; the
@@ -25,16 +21,17 @@ version and date. Earlier releases are described in their
   pairs read `)…(` on screen than `(…)`
   ([firecrawl/firecrawl#5931](https://github.com/firecrawl/firecrawl/issues/5931)).
 
-### Known limitations
+## [1.27.2] - 2026-12-03
 
-On pages whose brackets are stored by role:
+Changes since 1.27.1.
 
-- A pair split across a line break leaves a stray bracket.
-- A mirrored page whose only brackets wrap across lines may be read as
-  storing brackets by role.
-- Pairs around punctuation or separators alone, such as `(+)` or `(، )`,
-  Latin pairs next to inverted pairs, and brackets supplied by ActualText
-  beside inverted pairs can still be misread.
+### Fixed
+
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte
+  ([#694](https://github.com/firecrawl/pdf-inspector/pull/694)).
 
 ## [1.27.1] - 2026-11-24
 
