@@ -575,20 +575,26 @@ pub(crate) fn tj_tracking(
         numbers_since_string = 0;
         strings.push(object);
     }
-    if gaps.len() < 2 || gaps.iter().any(|gap| *gap < 0.0) {
+    if gaps.len() < 2 || gaps.iter().any(|gap| *gap < -space_threshold) {
         return None;
     }
-    let mut sorted = gaps;
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let seed = lower_median(&sorted);
-    let letter_gaps: Vec<f32> = sorted
-        .iter()
-        .copied()
-        .filter(|gap| *gap <= seed + space_threshold)
-        .collect();
-    let tracking = lower_median(&letter_gaps);
-    let tracking_max = (space_threshold * TRACKING_MAX).min(TRACKING_MAX_ABSOLUTE);
-    if tracking < space_threshold * TRACKING_MIN || tracking > tracking_max {
+    let natural = natural_word_break(&gaps, space_threshold);
+    let strict = if gaps.iter().any(|gap| *gap < 0.0) {
+        None
+    } else {
+        let mut sorted = gaps;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let seed = lower_median(&sorted);
+        let letter_gaps: Vec<f32> = sorted
+            .iter()
+            .copied()
+            .filter(|gap| *gap <= seed + space_threshold)
+            .collect();
+        let tracking = lower_median(&letter_gaps);
+        let tracking_max = (space_threshold * TRACKING_MAX).min(TRACKING_MAX_ABSOLUTE);
+        (tracking >= space_threshold * TRACKING_MIN && tracking <= tracking_max).then_some(tracking)
+    };
+    if strict.is_none() && natural.is_none() {
         return None;
     }
     // Tracked display text is letters, digits or Han/Kana with the odd
@@ -614,14 +620,67 @@ pub(crate) fn tj_tracking(
     }
     let needs_capitals =
         (space_threshold * TRACKING_NEEDS_CAPITALS).min(TRACKING_NEEDS_CAPITALS_MAX);
-    if tracking >= needs_capitals
-        && !texts
-            .iter()
-            .all(|text| text.chars().all(is_tracked_display_glyph))
+    match strict {
+        Some(tracking)
+            if tracking < needs_capitals
+                || texts
+                    .iter()
+                    .all(|text| text.chars().all(is_tracked_display_glyph)) =>
+        {
+            Some(tracking)
+        }
+        _ => natural,
+    }
+}
+
+/// Least step, as a share of the word-gap threshold (about one space
+/// width), between the widest letter gap and the narrowest word gap of a run
+/// read by [`natural_word_break`].
+const NATURAL_BREAK_MARGIN: f32 = 2.5;
+
+/// Least ratio of the narrowest word gap to the widest letter gap of a run
+/// read by [`natural_word_break`].
+const NATURAL_BREAK_RATIO: f32 = 1.5;
+
+/// The tracking that puts a glyph-per-string run's word-gap threshold in the
+/// middle of the widest step between its junction gaps (in reading order),
+/// for a run whose letters the fixed threshold would split: justified text
+/// in a narrow cell or column that a producer spreads by letter spacing, word
+/// by word, each word with its own spacing and the odd kern closing a pair
+/// (`[(p) -147 (l) -148 ... (h) -836 (a) -89 (n) -89 (d) -791 (m) 26 (y)]`).
+/// One median tracking does not fit such a run, and a single closing kern
+/// rules out the strict reading of [`tj_tracking`].
+///
+/// `None` unless the run's own gaps settle it: the widest letter gap is
+/// above the fixed threshold (below it, the fixed threshold already reads the
+/// run), the narrowest word gap stands at least about a space width and
+/// [`NATURAL_BREAK_RATIO`] times above it, and at least one word has three
+/// glyphs or more. A run of one-letter words has one kind of gap, and no
+/// such step.
+fn natural_word_break(gaps: &[f32], space_threshold: f32) -> Option<f32> {
+    let mut sorted = gaps.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let (letter, word) = sorted
+        .windows(2)
+        .map(|pair| (pair[0], pair[1]))
+        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))?;
+    if letter <= space_threshold
+        || word - letter < space_threshold * NATURAL_BREAK_MARGIN
+        || word < letter * NATURAL_BREAK_RATIO
     {
         return None;
     }
-    Some(tracking)
+    let mut longest = 1usize;
+    let mut run = 1usize;
+    for gap in gaps {
+        if *gap <= letter {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 1;
+        }
+    }
+    (longest >= 3).then(|| (letter + word) / 2.0 - space_threshold)
 }
 
 /// The word-gap and sub-run-ending thresholds, in thousandths of the font
