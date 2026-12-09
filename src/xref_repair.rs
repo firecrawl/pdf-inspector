@@ -593,7 +593,7 @@ fn pdf_dictionary_span_bounded(buf: &[u8], pos: usize, max_depth: usize) -> Opti
                 }
             }
             b'<' => i = skip_hex_string(buf, i)?,
-            b'(' => i = skip_literal_string(buf, i)?,
+            b'(' => i = skip_literal_string(buf, i, max_depth.saturating_sub(depth))?,
             b'%' => i = skip_comment(buf, i),
             _ => i += 1,
         }
@@ -602,8 +602,8 @@ fn pdf_dictionary_span_bounded(buf: &[u8], pos: usize, max_depth: usize) -> Opti
 }
 
 /// End of the literal string opening at `pos` (`(`), honouring `\` escapes
-/// and balanced nested parentheses up to `MAX_TRAILER_DEPTH`.
-fn skip_literal_string(buf: &[u8], pos: usize) -> Option<usize> {
+/// and balanced nested parentheses up to `max_nest` levels.
+fn skip_literal_string(buf: &[u8], pos: usize, max_nest: usize) -> Option<usize> {
     let mut nest = 0usize;
     let mut i = pos;
     loop {
@@ -612,7 +612,7 @@ fn skip_literal_string(buf: &[u8], pos: usize) -> Option<usize> {
             b'\\' => i += 1,
             b'(' => {
                 nest += 1;
-                if nest > MAX_TRAILER_DEPTH {
+                if nest > max_nest {
                     return None;
                 }
             }
@@ -687,7 +687,7 @@ fn skip_pdf_object(buf: &[u8], pos: usize, depth: usize) -> Option<usize> {
                 .map(|(_, end)| end)
         }
         b'<' => skip_hex_string(buf, pos),
-        b'(' => skip_literal_string(buf, pos),
+        b'(' => skip_literal_string(buf, pos, MAX_TRAILER_DEPTH.saturating_sub(depth)),
         b'/' => Some(pdf_token_end(buf, pos + 1)),
         b'[' => {
             let mut i = pos + 1;
@@ -1189,19 +1189,47 @@ mod tests {
 
     #[test]
     fn deeply_nested_literal_string_in_trailer_is_rejected() {
-        let make_nested_str = |nest: usize| -> Vec<u8> {
-            let mut d = b"<< /A (".to_vec();
-            d.extend(std::iter::repeat_n(b'(', nest));
-            d.extend(std::iter::repeat_n(b')', nest));
-            d.extend_from_slice(b") >>");
+        let make_nested_str = |dict_depth: usize, paren_nest: usize| -> Vec<u8> {
+            let mut d = Vec::new();
+            for _ in 0..dict_depth {
+                d.extend_from_slice(b"<< /A ");
+            }
+            d.push(b'(');
+            d.extend(std::iter::repeat_n(b'(', paren_nest));
+            d.extend(std::iter::repeat_n(b')', paren_nest));
+            d.push(b')');
+            for _ in 0..dict_depth {
+                d.extend_from_slice(b" >>");
+            }
             d
         };
 
-        let at_limit = make_nested_str(MAX_TRAILER_DEPTH);
+        // Combined dict depth + nested paren depth is capped at MAX_TRAILER_DEPTH.
+        let at_limit = make_nested_str(1, MAX_TRAILER_DEPTH - 1);
         assert_eq!(pdf_dictionary_span(&at_limit, 0), Some((0, at_limit.len())));
 
-        let over_limit = make_nested_str(MAX_TRAILER_DEPTH + 1);
+        let over_limit = make_nested_str(1, MAX_TRAILER_DEPTH);
         assert_eq!(pdf_dictionary_span(&over_limit, 0), None);
+
+        let combined_at_limit = make_nested_str(20, MAX_TRAILER_DEPTH - 20);
+        assert_eq!(
+            pdf_dictionary_span(&combined_at_limit, 0),
+            Some((0, combined_at_limit.len()))
+        );
+
+        let combined_over_limit = make_nested_str(20, MAX_TRAILER_DEPTH - 19);
+        assert_eq!(pdf_dictionary_span(&combined_over_limit, 0), None);
+
+        // Array nesting + literal-string parenthesis nesting share the same cap.
+        let mut arr_over = b"<< /A ".to_vec();
+        arr_over.extend(std::iter::repeat_n(b'[', 20));
+        arr_over.push(b'(');
+        arr_over.extend(std::iter::repeat_n(b'(', MAX_TRAILER_DEPTH - 19));
+        arr_over.extend(std::iter::repeat_n(b')', MAX_TRAILER_DEPTH - 19));
+        arr_over.push(b')');
+        arr_over.extend(std::iter::repeat_n(b']', 20));
+        arr_over.extend_from_slice(b" /Prev 1 >>");
+        assert_eq!(find_dict_key(&arr_over, b"/Prev"), None);
     }
 
     #[test]
