@@ -22,6 +22,22 @@ impl Drop for FormBytesBudget {
     }
 }
 
+/// The shared per-page decompression byte budget set for the test's thread,
+/// restored when dropped.
+struct PageBytesBudget(Option<usize>);
+
+impl PageBytesBudget {
+    fn set(bytes: usize) -> Self {
+        Self(PAGE_CONTENT_BYTES_OVERRIDE.with(|budget| budget.replace(Some(bytes))))
+    }
+}
+
+impl Drop for PageBytesBudget {
+    fn drop(&mut self) {
+        PAGE_CONTENT_BYTES_OVERRIDE.with(|budget| budget.set(self.0));
+    }
+}
+
 /// A page whose forms execute more bytes than the budget allows is not
 /// flagged: from the form that would pass the budget on, none is read,
 /// the page's evidence is incomplete and it keeps the classification the
@@ -237,4 +253,248 @@ fn a_form_past_the_budget_is_refused_before_it_is_decoded() {
         assert!(!state.incomplete);
         assert_eq!(state.executed_form_bytes, cell.len());
     }
+}
+
+/// Page content streams draw from the page's shared decompression budget:
+/// once a stream would exceed what remains, it is refused before decoding
+/// past the limit, later streams are skipped, the scan is marked incomplete
+/// (never flagging an invisible text layer), and `no_text` is suppressed.
+#[test]
+fn page_content_stream_past_budget_marks_scan_incomplete() {
+    use lopdf::dictionary;
+
+    let first = format!("{FULL_PAGE_IMAGE}BT /F1 12 Tf 3 Tr (a) Tj ET");
+    let second = format!(
+        "{}BT /F1 12 Tf 3 Tr (b) Tj ET",
+        "% padding comment line\n".repeat(200)
+    );
+    let third = "BT /F1 12 Tf 3 Tr (c) Tj ET";
+
+    for deflated in [true, false] {
+        let (mut doc, page_id, _) = synthetic_page(true, false, &[]);
+        let s1 = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {},
+            first.as_bytes().to_vec(),
+        )));
+        let mut s2_stream = lopdf::Stream::new(dictionary! {}, second.as_bytes().to_vec());
+        if deflated {
+            s2_stream.compress().unwrap();
+            assert!(s2_stream.content.len() < second.len() / 4);
+        }
+        let s2 = doc.add_object(Object::Stream(s2_stream));
+        let s3 = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {},
+            third.as_bytes().to_vec(),
+        )));
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "Contents",
+            Object::Array(vec![
+                Object::Reference(s1),
+                Object::Reference(s2),
+                Object::Reference(s3),
+            ]),
+        );
+
+        // Budget admits stream 1, refuses stream 2 by 1 byte, and skips stream 3.
+        {
+            let _budget = PageBytesBudget::set(first.len() + second.len() - 1);
+            let mut bytes_left = page_content_bytes_budget();
+            let (executed, counts, _scanned_forms) = scan_page_content(
+                &doc,
+                page_id,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut bytes_left,
+            );
+            assert!(executed.page_bytes_exceeded, "deflated {deflated}");
+            assert!(
+                !executed.shows_only_a_hidden_text_layer,
+                "incomplete scan must not flag invisible layer, deflated {deflated}"
+            );
+            assert_eq!(
+                counts.text_ops, 1,
+                "only stream 1 counted, deflated {deflated}"
+            );
+            assert_eq!(bytes_left, 0, "sticky exhaustion, deflated {deflated}");
+
+            let analysis = analyze_page_content(&doc, page_id);
+            assert!(analysis.content_decode_truncated, "deflated {deflated}");
+            assert!(!analysis.has_invisible_text_layer, "deflated {deflated}");
+            assert_eq!(analysis.text_operator_count, 1, "deflated {deflated}");
+        }
+
+        // Budget fits all three streams: all are scanned cleanly.
+        {
+            let _budget = PageBytesBudget::set(first.len() + second.len() + third.len());
+            let analysis = analyze_page_content(&doc, page_id);
+            assert!(!analysis.content_decode_truncated, "deflated {deflated}");
+            assert!(analysis.has_invisible_text_layer, "deflated {deflated}");
+            assert_eq!(analysis.text_operator_count, 3, "deflated {deflated}");
+        }
+    }
+}
+
+/// Page content streams, invoked Form XObjects, and bound Form XObjects
+/// share one per-page decompression budget: bytes consumed by earlier
+/// streams leave only the remainder for later bound forms, and refusal is
+/// sticky while suppressing `no_text`.
+#[test]
+fn shared_budget_spans_page_content_and_bound_forms() {
+    let page_stream = "BT /F1 12 Tf (page) Tj ET";
+    let form_a_body = "BT /F1 12 Tf (alpha) Tj ET";
+    let form_b_body = format!(
+        "{}BT /F1 12 Tf (beta) Tj ET",
+        "% padding comment line\n".repeat(200)
+    );
+    let form_c_body = "BT /F1 12 Tf (gamma) Tj ET";
+
+    let forms = [
+        TestForm {
+            name: "FmA",
+            content: form_a_body,
+            ..PAGE_FORM
+        },
+        TestForm {
+            name: "FmB",
+            content: form_b_body.as_str(),
+            ..PAGE_FORM
+        },
+        TestForm {
+            name: "FmC",
+            content: form_c_body,
+            ..PAGE_FORM
+        },
+    ];
+    let (mut doc, page_id, content_id) = synthetic_page(false, false, &forms);
+    set_page_content(&mut doc, content_id, page_stream);
+    let fb_stream = resource_stream_mut(&mut doc, page_id, b"XObject", "FmB");
+    fb_stream.compress().unwrap();
+    assert!(fb_stream.content.len() < form_b_body.len() / 4);
+
+    // Budget fits page_stream + FmA, but not FmB: FmB is refused and FmC is
+    // skipped (sticky). Even if page_stream alone fit, scan_xobjects_in_resources
+    // does not get a fresh budget.
+    {
+        let _budget =
+            PageBytesBudget::set(page_stream.len() + form_a_body.len() + form_b_body.len() - 1);
+        let analysis = analyze_page_content(&doc, page_id);
+        assert!(analysis.content_decode_truncated);
+        assert_eq!(
+            analysis.text_operator_count, 2,
+            "page stream + FmA counted; FmB refused and FmC skipped"
+        );
+    }
+
+    // If page_stream itself exhausts the budget, bound forms are skipped too
+    // and the page is never reported as `no_text`.
+    {
+        let _budget = PageBytesBudget::set(page_stream.len() - 1);
+        let analysis = analyze_page_content(&doc, page_id);
+        assert!(analysis.content_decode_truncated);
+        assert_eq!(analysis.text_operator_count, 0);
+        let detected = detect_from_document(&doc, 1, &DetectionConfig::default()).unwrap();
+        assert_eq!(
+            detected.ocr_reasons_by_page.get(&1),
+            Some(&vec![crate::OCR_REASON_SCANNED.to_string()]),
+            "truncated page must not be classified as no_text"
+        );
+    }
+
+    // Budget covering page_stream + all three forms reads everything.
+    {
+        let _budget = PageBytesBudget::set(
+            page_stream.len() + form_a_body.len() + form_b_body.len() + form_c_body.len(),
+        );
+        let analysis = analyze_page_content(&doc, page_id);
+        assert!(!analysis.content_decode_truncated);
+        assert_eq!(analysis.text_operator_count, 4);
+    }
+}
+
+/// An invoked Form XObject draws from the same per-page decompression
+/// budget as page content and bound forms: once an invoked form exhausts
+/// the shared page budget, subsequent bound forms are skipped too.
+#[test]
+fn invoked_form_shares_page_decode_budget() {
+    let page_stream = "/FmInvoked Do";
+    let invoked_body = format!(
+        "{}BT /F1 12 Tf (invoked) Tj ET",
+        "% padding comment line\n".repeat(100)
+    );
+    let extra_body = "BT /F1 12 Tf (extra) Tj ET";
+    let forms = [
+        TestForm {
+            name: "FmInvoked",
+            content: invoked_body.as_str(),
+            ..PAGE_FORM
+        },
+        TestForm {
+            name: "FmExtra",
+            content: extra_body,
+            ..PAGE_FORM
+        },
+    ];
+    let (mut doc, page_id, content_id) = synthetic_page(false, false, &forms);
+    set_page_content(&mut doc, content_id, page_stream);
+    resource_stream_mut(&mut doc, page_id, b"XObject", "FmInvoked")
+        .compress()
+        .unwrap();
+
+    // Budget covers page_stream only, not FmInvoked: FmInvoked exhausts the
+    // shared page budget during scan_page, so scan_xobjects_in_resources skips
+    // both FmInvoked and FmExtra.
+    let _budget = PageBytesBudget::set(page_stream.len() + invoked_body.len() - 1);
+    let analysis = analyze_page_content(&doc, page_id);
+    assert!(analysis.content_decode_truncated);
+    assert!(analysis.form_bytes_exceeded);
+    assert_eq!(analysis.text_operator_count, 0);
+}
+
+/// An invoked Form XObject is decoded and charged once during `scan_page` and
+/// reused in `scan_xobjects_in_resources` rather than consuming the shared
+/// per-page budget twice, so a tight budget matching the single-pass byte
+/// total admits both the invoked form and a second bound form without
+/// truncating.
+#[test]
+fn invoked_form_is_not_double_charged_in_bound_form_walk() {
+    let page_stream = "/FmInvoked Do";
+    let invoked_body = format!(
+        "{}BT /F1 12 Tf (invoked) Tj ET",
+        "% padding comment line\n".repeat(150)
+    );
+    let bound_body = format!(
+        "{}BT /F1 12 Tf (bound) Tj ET",
+        "% padding comment line\n".repeat(50)
+    );
+    let forms = [
+        TestForm {
+            name: "FmInvoked",
+            content: invoked_body.as_str(),
+            ..PAGE_FORM
+        },
+        TestForm {
+            name: "FmBound",
+            content: bound_body.as_str(),
+            ..PAGE_FORM
+        },
+    ];
+    let (mut doc, page_id, content_id) = synthetic_page(false, false, &forms);
+    set_page_content(&mut doc, content_id, page_stream);
+    resource_stream_mut(&mut doc, page_id, b"XObject", "FmInvoked")
+        .compress()
+        .unwrap();
+    resource_stream_mut(&mut doc, page_id, b"XObject", "FmBound")
+        .compress()
+        .unwrap();
+
+    // Budget equals the exact single-pass total: if FmInvoked were charged a
+    // second time in scan_xobjects_in_resources, the budget would be exceeded
+    // and FmBound would be skipped.
+    let single_pass_total = page_stream.len() + invoked_body.len() + bound_body.len();
+    assert!(single_pass_total < page_stream.len() + 2 * invoked_body.len());
+    let _budget = PageBytesBudget::set(single_pass_total);
+    let analysis = analyze_page_content(&doc, page_id);
+    assert!(!analysis.content_decode_truncated);
+    assert!(!analysis.form_bytes_exceeded);
+    assert_eq!(analysis.text_operator_count, 2);
 }
