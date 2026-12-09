@@ -59,21 +59,26 @@ pub(super) struct ExecutedContent {
     /// or is itself past `FORM_CONTENT_CACHE_MAX_BYTES` — from which point
     /// no form is followed and the evidence is incomplete.
     pub(super) form_bytes_exceeded: bool,
+    /// Whether a page content stream, or an invoked form/pattern cell, went
+    /// unread because the page's shared decompression byte budget ran out.
+    pub(super) page_bytes_exceeded: bool,
 }
 
 /// The page's content streams read as one — the text render mode and the
 /// matrix carry from each to the next — and followed through `Do`: an
 /// image is measured on the visible page box, a form is run in place.
 /// Names resolve in the page's own resources first, then in those it
-/// inherits. Returns what the page executed and the streams' own counts;
+/// inherits. Decompression draws from `bytes_left`, the page's shared
+/// byte budget. Returns what the page executed and the streams' own counts;
 /// the text characters and font names met go to the sets given.
 pub(super) fn scan_page_content(
     doc: &Document,
     page_id: ObjectId,
     unique_chars: &mut HashSet<u8>,
     used_font_names: &mut HashSet<Vec<u8>>,
+    bytes_left: &mut usize,
 ) -> (ExecutedContent, ContentCounts) {
-    let (state, counts) = scan_page(doc, page_id, unique_chars, used_font_names);
+    let (state, counts) = scan_page(doc, page_id, unique_chars, used_font_names, bytes_left);
     (state.executed(), counts)
 }
 
@@ -82,9 +87,16 @@ pub(super) fn scan_page_content(
 /// `analyze_page_content`. For the pages a sample left out, whose OCR
 /// reason is reported all the same.
 pub(super) fn page_executed_content(doc: &Document, page_id: ObjectId) -> ExecutedContent {
-    scan_page(doc, page_id, &mut HashSet::new(), &mut HashSet::new())
-        .0
-        .executed()
+    let mut bytes_left = page_content_bytes_budget();
+    scan_page(
+        doc,
+        page_id,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+        &mut bytes_left,
+    )
+    .0
+    .executed()
 }
 
 /// [`scan_content_stream`] of one stream on its own — the initial
@@ -129,11 +141,17 @@ fn resource_chain<'a>(
 
 /// The scan of the page's content streams, followed through `Do`, and
 /// the streams' own counts.
+///
+/// Each page content stream and invoked form draws from `bytes_left`, the
+/// page's shared decompression budget. Once a stream would exceed what is
+/// left of that budget, it is refused without decoding past the limit, no
+/// later streams are read, and the scan's evidence is marked incomplete.
 fn scan_page<'a>(
     doc: &'a Document,
     page_id: ObjectId,
     unique_chars: &mut HashSet<u8>,
     used_font_names: &mut HashSet<Vec<u8>>,
+    bytes_left: &mut usize,
 ) -> (ContentScanState<'a>, ContentCounts) {
     let page_box = visible_page_box(doc, page_id).unwrap_or(PageBox::LETTER);
     let page_resources = doc.get_page_resources(page_id).ok();
@@ -142,12 +160,20 @@ fn scan_page<'a>(
         .map(|(own, ancestors)| resource_chain(doc, *own, ancestors))
         .unwrap_or_default();
     let mut state = ContentScanState::new(doc, page_box, true);
+    state.page_bytes_left = *bytes_left;
     let mut counts = ContentCounts::default();
     for content_id in doc.get_page_contents(page_id) {
+        if state.page_bytes_exceeded {
+            break;
+        }
         if let Ok(Object::Stream(stream)) = doc.get_object(content_id) {
-            let content = stream
-                .decompressed_content()
-                .unwrap_or_else(|_| stream.content.clone());
+            let Some(content) = decoded_within(stream, state.page_bytes_left) else {
+                state.page_bytes_left = 0;
+                state.page_bytes_exceeded = true;
+                state.incomplete = true;
+                break;
+            };
+            state.page_bytes_left = state.page_bytes_left.saturating_sub(content.len());
             counts.add(scan_content_stream(
                 &content,
                 unique_chars,
@@ -157,6 +183,7 @@ fn scan_page<'a>(
             ));
         }
     }
+    *bytes_left = state.page_bytes_left;
     (state, counts)
 }
 
@@ -221,6 +248,25 @@ thread_local! {
     /// The byte budget set in place of `EXECUTED_FORM_BYTES_MAX` on this thread.
     static EXECUTED_FORM_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// The byte budget set in place of `MAX_PAGE_CONTENT_BYTES` on this thread.
+    static PAGE_CONTENT_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The shared per-page decompression byte budget:
+/// [`crate::extractor::content_decode::MAX_PAGE_CONTENT_BYTES`].
+#[cfg(not(test))]
+pub(super) fn page_content_bytes_budget() -> usize {
+    crate::extractor::content_decode::MAX_PAGE_CONTENT_BYTES
+}
+
+/// The shared per-page decompression byte budget: what the test on this
+/// thread set in place of `MAX_PAGE_CONTENT_BYTES`, or the constant.
+#[cfg(test)]
+pub(super) fn page_content_bytes_budget() -> usize {
+    PAGE_CONTENT_BYTES_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or(crate::extractor::content_decode::MAX_PAGE_CONTENT_BYTES)
 }
 
 /// How many bytes of form content — decompressed, and its masked copy —
@@ -370,6 +416,11 @@ struct ContentScanState<'a> {
     /// content would have taken the bytes executed past it, or is itself
     /// past `FORM_CONTENT_CACHE_MAX_BYTES`; from then on none is followed.
     form_bytes_exceeded: bool,
+    /// Remaining bytes in the page's shared decompression budget.
+    page_bytes_left: usize,
+    /// Whether a page stream or invoked form/cell ran past the page's
+    /// shared decompression budget.
+    page_bytes_exceeded: bool,
     /// Whether content went unread — the invocation budget, the byte
     /// budget or the depth cap ran out — so that the page's evidence is
     /// incomplete.
@@ -422,6 +473,8 @@ impl<'a> ContentScanState<'a> {
             executed_form_bytes: 0,
             form_bytes_budget: executed_form_bytes_budget(),
             form_bytes_exceeded: false,
+            page_bytes_left: page_content_bytes_budget(),
+            page_bytes_exceeded: false,
             incomplete: false,
             form_content: HashMap::new(),
             form_content_bytes: 0,
@@ -739,6 +792,8 @@ impl<'a> ContentScanState<'a> {
                 // The forms the cell invokes run against the page's budgets.
                 cell_state.executed_form_bytes = self.executed_form_bytes;
                 cell_state.form_bytes_budget = self.form_bytes_budget;
+                cell_state.page_bytes_left = self.page_bytes_left;
+                cell_state.page_bytes_exceeded = self.page_bytes_exceeded;
                 scan_content_stream(
                     &content,
                     &mut HashSet::new(),
@@ -749,6 +804,8 @@ impl<'a> ContentScanState<'a> {
                 self.form_invocations += cell_state.form_invocations;
                 self.executed_form_bytes = cell_state.executed_form_bytes;
                 self.form_bytes_exceeded |= cell_state.form_bytes_exceeded;
+                self.page_bytes_left = cell_state.page_bytes_left;
+                self.page_bytes_exceeded |= cell_state.page_bytes_exceeded;
                 self.incomplete |= cell_state.incomplete;
                 cell_state.drew_image
             }
@@ -932,19 +989,27 @@ impl<'a> ContentScanState<'a> {
     /// refused: nothing further is followed, and the page's evidence is
     /// incomplete.
     fn form_bytes_admitted(&mut self, stream: &lopdf::Stream) -> Option<Vec<u8>> {
-        if self.form_bytes_exceeded {
+        if self.form_bytes_exceeded || self.page_bytes_exceeded {
             self.form_bytes_refused();
             return None;
         }
-        let limit = self
+        let form_limit = self
             .form_bytes_budget
             .saturating_sub(self.executed_form_bytes)
             .min(FORM_CONTENT_CACHE_MAX_BYTES);
+        let limit = form_limit.min(self.page_bytes_left);
         let Some(content) = decoded_within(stream, limit) else {
             self.form_bytes_refused();
+            if self.page_bytes_left <= form_limit {
+                self.page_bytes_left = 0;
+                self.page_bytes_exceeded = true;
+            } else {
+                self.page_bytes_left = self.page_bytes_left.saturating_sub(limit);
+            }
             return None;
         };
         self.executed_form_bytes += content.len();
+        self.page_bytes_left = self.page_bytes_left.saturating_sub(content.len());
         Some(content)
     }
 
@@ -1002,6 +1067,7 @@ impl<'a> ContentScanState<'a> {
             shows_only_a_hidden_text_layer: self.shows_only_a_hidden_text_layer(),
             form_bytes: self.executed_form_bytes,
             form_bytes_exceeded: self.form_bytes_exceeded,
+            page_bytes_exceeded: self.page_bytes_exceeded,
         }
     }
 }

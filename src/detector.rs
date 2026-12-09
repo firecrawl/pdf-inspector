@@ -646,6 +646,11 @@ struct PageAnalysis {
     /// `has_invisible_text_layer`.
     executed_form_bytes: usize,
     form_bytes_exceeded: bool,
+    /// Whether any page content stream or bound Form XObject was skipped
+    /// because the page's shared decompression budget ran out. When true,
+    /// unread streams may still contain text, so the page is not classified
+    /// as `no_text`.
+    content_decode_truncated: bool,
     /// Total image area in pixels (reserved for future use)
     #[allow(dead_code)]
     total_image_area: u64,
@@ -699,7 +704,11 @@ fn page_ocr_reasons(a: &PageAnalysis) -> Vec<&'static str> {
     }
     if reasons.is_empty() {
         let has_extractable_text = a.text_operator_count > 0 && a.unique_text_chars > 0;
-        if !has_extractable_text && !a.has_images && !a.has_template_image {
+        if !has_extractable_text
+            && !a.has_images
+            && !a.has_template_image
+            && !a.content_decode_truncated
+        {
             reasons.push(crate::OCR_REASON_NO_TEXT);
         } else {
             // Image-backed with no usable text, or too little text to trust.
@@ -884,11 +893,21 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     // inline and indirect resource dicts respectively.
     let page_resources = doc.get_page_resources(page_id).ok();
 
+    // One shared decompression budget covers page content streams, invoked
+    // forms, bound Form XObjects, and embedded font fallback streams on this
+    // page so total decompressed bytes stay bounded.
+    let mut page_bytes_left = content_scan::page_content_bytes_budget();
+
     // The page's content streams, read as one and followed through `Do`
     // (see `content_scan`), with the raw font names they use.
     let mut page_font_names: HashSet<Vec<u8>> = HashSet::new();
-    let (executed, page_counts) =
-        content_scan::scan_page_content(doc, page_id, &mut all_unique_chars, &mut page_font_names);
+    let (executed, page_counts) = content_scan::scan_page_content(
+        doc,
+        page_id,
+        &mut all_unique_chars,
+        &mut page_font_names,
+        &mut page_bytes_left,
+    );
     counts.add(page_counts);
 
     // Resolve font names against the page's resource dictionaries,
@@ -905,7 +924,9 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     }
 
     // Scan XObject Form contents for text operators, collect their fonts,
-    // and resolve font names per-XObject scope.
+    // and resolve font names per-XObject scope, continuing under the same
+    // remaining page byte budget.
+    let mut content_decode_truncated = executed.page_bytes_exceeded;
     if let Some((resource_dict, resource_ids)) = page_resources {
         let mut visited = HashSet::new();
         if let Some(resources) = resource_dict {
@@ -917,6 +938,8 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
                 &mut all_unique_chars,
                 &mut used_font_ids,
                 &mut font_map,
+                &mut page_bytes_left,
+                &mut content_decode_truncated,
             ));
         }
         for resource_id in resource_ids {
@@ -929,6 +952,8 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
                     &mut all_unique_chars,
                     &mut used_font_ids,
                     &mut font_map,
+                    &mut page_bytes_left,
+                    &mut content_decode_truncated,
                 ));
             }
         }
@@ -993,8 +1018,15 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     // Check for Identity-H/V fonts without ToUnicode — these produce garbage text.
     // Only consider fonts actually USED by Tf operators in content streams (P1 fix),
     // and include fonts from Form XObject Resources (P2 fix).
-    let has_identity_h_no_tounicode =
-        text_ops > 0 && used_fonts_have_identity_h_no_tounicode(&used_font_ids, &font_map, doc);
+    let mut font_fallback_cache: HashMap<ObjectId, bool> = HashMap::new();
+    let has_identity_h_no_tounicode = text_ops > 0
+        && used_fonts_have_identity_h_no_tounicode(
+            &used_font_ids,
+            &font_map,
+            doc,
+            &mut page_bytes_left,
+            &mut font_fallback_cache,
+        );
 
     // Check for Type3-only fonts — glyph bitmaps without Unicode mapping.
     // Uses the usage-based font set for accuracy.
@@ -1004,8 +1036,21 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     // CID-encoded fonts with ToUnicode produce low unique_alphanum_chars in raw
     // bytes but are fully decodable — we need this to avoid false scan detection.
     // Only considers fonts actually USED via Tf operators (P1 + P2 fix).
-    let has_decodable_text_fonts =
-        text_ops > 0 && used_fonts_have_decodable_text(&used_font_ids, &font_map, doc);
+    let has_decodable_text_fonts = text_ops > 0
+        && used_fonts_have_decodable_text(
+            &used_font_ids,
+            &font_map,
+            doc,
+            &mut page_bytes_left,
+            &mut font_fallback_cache,
+        );
+
+    if content_decode_truncated {
+        log::debug!(
+            "page {page_id:?}: content stream decompression hit the per-page byte budget; \
+             remaining streams were skipped and no_text classification is suppressed"
+        );
+    }
 
     PageAnalysis {
         text_operator_count: text_ops,
@@ -1017,6 +1062,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
         has_invisible_text_layer,
         executed_form_bytes,
         form_bytes_exceeded,
+        content_decode_truncated,
         total_image_area,
         image_count,
         unique_text_chars: all_unique_chars.len() as u32,
@@ -1410,6 +1456,7 @@ fn page_has_identity_h_no_tounicode(doc: &Document, page_id: ObjectId) -> bool {
 
     let mut has_undecodable_identity_h = false;
     let mut has_other_decodable_font = false;
+    let mut bytes_left = content_scan::page_content_bytes_budget();
 
     for font_dict in fonts.values() {
         let subtype = font_dict
@@ -1435,7 +1482,7 @@ fn page_has_identity_h_no_tounicode(doc: &Document, page_id: ObjectId) -> bool {
                     has_other_decodable_font = true;
                     continue;
                 }
-                if identity_h_font_has_fallback(font_dict, doc) {
+                if identity_h_font_has_fallback(font_dict, doc, &mut bytes_left) {
                     // Fallback decoding path works — decodable
                     has_other_decodable_font = true;
                     continue;
@@ -1472,7 +1519,11 @@ fn page_has_identity_h_no_tounicode(doc: &Document, page_id: ObjectId) -> bool {
 
 /// Check whether an Identity-H font without ToUnicode can still be decoded
 /// via one of the extraction pipeline's fallback paths.
-fn identity_h_font_has_fallback(font_dict: &lopdf::Dictionary, doc: &Document) -> bool {
+fn identity_h_font_has_fallback(
+    font_dict: &lopdf::Dictionary,
+    doc: &Document,
+    bytes_left: &mut usize,
+) -> bool {
     let desc_fonts_obj = match font_dict.get(b"DescendantFonts").ok() {
         Some(obj) => obj,
         None => return false,
@@ -1524,21 +1575,18 @@ fn identity_h_font_has_fallback(font_dict: &lopdf::Dictionary, doc: &Document) -
                     .and_then(|o| o.as_reference().ok())
             });
         if let Some(ff_ref) = font_file_ref {
-            if embedded_font_has_cmap(doc, ff_ref) {
-                return true;
-            }
-            // Fallback 3: no cmap, but the glyph order is the standard
-            // Macintosh one and the metrics corroborate it (see
-            // `mac_glyph_order`); extraction decodes it.
-            if crate::mac_glyph_order::cid_to_gid_is_identity(cid_font_dict, doc)
-                && doc
-                    .get_object(ff_ref)
-                    .and_then(Object::as_stream)
-                    .ok()
-                    .and_then(|stream| stream.decompressed_content().ok())
-                    .is_some_and(|data| crate::mac_glyph_order::font_file_follows_mac_order(&data))
-            {
-                return true;
+            if let Some(data) = decompressed_font_program(doc, ff_ref, bytes_left) {
+                if font_data_has_cmap(&data) {
+                    return true;
+                }
+                // Fallback 3: no cmap, but the glyph order is the standard
+                // Macintosh one and the metrics corroborate it (see
+                // `mac_glyph_order`); extraction decodes it.
+                if crate::mac_glyph_order::cid_to_gid_is_identity(cid_font_dict, doc)
+                    && crate::mac_glyph_order::font_file_follows_mac_order(&data)
+                {
+                    return true;
+                }
             }
         }
     }
@@ -1546,18 +1594,35 @@ fn identity_h_font_has_fallback(font_dict: &lopdf::Dictionary, doc: &Document) -
     false
 }
 
-/// Quick check whether an embedded TrueType/OpenType font has a cmap table
-/// that can map GIDs to Unicode codepoints.
-fn embedded_font_has_cmap(doc: &Document, font_ref: lopdf::ObjectId) -> bool {
-    let stream = match doc.get_object(font_ref).and_then(Object::as_stream) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let data = match stream.decompressed_content() {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
-    let face = match ttf_parser::Face::parse(&data, 0) {
+/// Decompress an embedded font program within both `MAX_STREAM_DECOMPRESSED_BYTES`
+/// and the page's remaining shared decode budget.
+fn decompressed_font_program(
+    doc: &Document,
+    font_ref: lopdf::ObjectId,
+    bytes_left: &mut usize,
+) -> Option<Vec<u8>> {
+    let stream = doc.get_object(font_ref).and_then(Object::as_stream).ok()?;
+    let limit = crate::MAX_STREAM_DECOMPRESSED_BYTES.min(*bytes_left);
+    if limit == 0 {
+        return None;
+    }
+    match stream.decompressed_content_with_limit(limit) {
+        Ok(data) => {
+            *bytes_left = bytes_left.saturating_sub(data.len());
+            Some(data)
+        }
+        Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
+            *bytes_left = bytes_left.saturating_sub(limit);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Quick check whether an embedded TrueType/OpenType font program has a cmap
+/// table that can map GIDs to Unicode codepoints.
+fn font_data_has_cmap(data: &[u8]) -> bool {
+    let face = match ttf_parser::Face::parse(data, 0) {
         Ok(f) => f,
         Err(_) => return false,
     };
@@ -1636,6 +1701,7 @@ fn page_has_decodable_text_fonts(doc: &Document, page_id: ObjectId) -> bool {
         Ok(f) => f,
         Err(_) => return false,
     };
+    let mut bytes_left = content_scan::page_content_bytes_budget();
     for font_dict in fonts.values() {
         // Any font with ToUnicode is decodable
         if font_dict.get(b"ToUnicode").is_ok() {
@@ -1653,7 +1719,7 @@ fn page_has_decodable_text_fonts(doc: &Document, page_id: ObjectId) -> bool {
             }
             Some(b"Type0") => {
                 // Type0 (CID) without ToUnicode — check if it has a fallback path
-                if identity_h_font_has_fallback(font_dict, doc) {
+                if identity_h_font_has_fallback(font_dict, doc, &mut bytes_left) {
                     return true;
                 }
             }
@@ -1673,6 +1739,8 @@ fn used_fonts_have_identity_h_no_tounicode(
     used_font_ids: &HashSet<ObjectId>,
     font_map: &HashMap<ObjectId, FontInfo>,
     doc: &Document,
+    bytes_left: &mut usize,
+    fallback_cache: &mut HashMap<ObjectId, bool>,
 ) -> bool {
     let mut has_undecodable_identity_h = false;
     let mut has_other_decodable_font = false;
@@ -1695,7 +1763,10 @@ fn used_fonts_have_identity_h_no_tounicode(
                     has_other_decodable_font = true;
                     continue;
                 }
-                if identity_h_font_has_fallback(&info.dict, doc) {
+                let has_fallback = *fallback_cache
+                    .entry(*id)
+                    .or_insert_with(|| identity_h_font_has_fallback(&info.dict, doc, bytes_left));
+                if has_fallback {
                     has_other_decodable_font = true;
                     continue;
                 }
@@ -1751,6 +1822,8 @@ fn used_fonts_have_decodable_text(
     used_font_ids: &HashSet<ObjectId>,
     font_map: &HashMap<ObjectId, FontInfo>,
     doc: &Document,
+    bytes_left: &mut usize,
+    fallback_cache: &mut HashMap<ObjectId, bool>,
 ) -> bool {
     for id in used_font_ids {
         let Some(info) = font_map.get(id) else {
@@ -1764,7 +1837,10 @@ fn used_fonts_have_decodable_text(
                 return true;
             }
             Some(b"Type0") => {
-                if identity_h_font_has_fallback(&info.dict, doc) {
+                let has_fallback = *fallback_cache
+                    .entry(*id)
+                    .or_insert_with(|| identity_h_font_has_fallback(&info.dict, doc, bytes_left));
+                if has_fallback {
                     return true;
                 }
             }
@@ -1774,6 +1850,7 @@ fn used_fonts_have_decodable_text(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_xobjects_in_resources(
     doc: &Document,
     resources: &lopdf::Dictionary,
@@ -1781,6 +1858,8 @@ fn scan_xobjects_in_resources(
     unique_chars: &mut HashSet<u8>,
     used_font_ids: &mut HashSet<ObjectId>,
     font_map: &mut HashMap<ObjectId, FontInfo>,
+    bytes_left: &mut usize,
+    truncated: &mut bool,
 ) -> ContentCounts {
     let mut counts = ContentCounts::default();
 
@@ -1808,9 +1887,6 @@ fn scan_xobjects_in_resources(
                 .and_then(|o| o.as_name().ok());
             match subtype {
                 Some(b"Form") => {
-                    let content = stream
-                        .decompressed_content()
-                        .unwrap_or_else(|_| stream.content.clone());
                     // Collect raw font names from this XObject's content stream.
                     // Every form bound is counted here, invoked or not, as
                     // the text and font tallies always have been; what the
@@ -1821,13 +1897,27 @@ fn scan_xobjects_in_resources(
                         content_resources::stream_resources(doc, stream)
                             .into_iter()
                             .collect();
-                    counts.add(content_scan::scan_content_stream_alone(
-                        doc,
-                        &content,
-                        unique_chars,
-                        &mut xobj_font_names,
-                        &own_resources,
-                    ));
+                    // Decode within the page's remaining shared byte budget.
+                    // Sticky: once any stream exceeds the budget, later forms
+                    // are skipped without decompressing.
+                    let content = if *truncated {
+                        None
+                    } else {
+                        content_resources::decoded_within(stream, *bytes_left)
+                    };
+                    if let Some(content) = content.as_ref() {
+                        *bytes_left = bytes_left.saturating_sub(content.len());
+                        counts.add(content_scan::scan_content_stream_alone(
+                            doc,
+                            content,
+                            unique_chars,
+                            &mut xobj_font_names,
+                            &own_resources,
+                        ));
+                    } else {
+                        *bytes_left = 0;
+                        *truncated = true;
+                    }
 
                     // Resolve the Form XObject's /Resources — handle both inline
                     // dicts and indirect references (P2 fix: indirect refs were
@@ -1856,6 +1946,8 @@ fn scan_xobjects_in_resources(
                             unique_chars,
                             used_font_ids,
                             font_map,
+                            bytes_left,
+                            truncated,
                         ));
                     }
                 }
@@ -2497,6 +2589,17 @@ mod tests {
         // No text, no image → no_text.
         let blank = PageAnalysis::default();
         assert_eq!(page_ocr_reasons(&blank), vec![crate::OCR_REASON_NO_TEXT]);
+
+        // A page whose content decompression hit its byte budget may still
+        // hold text in unread streams, so no_text is suppressed.
+        let truncated = PageAnalysis {
+            content_decode_truncated: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            page_ocr_reasons(&truncated),
+            vec![crate::OCR_REASON_SCANNED]
+        );
 
         // Vector-outlined text.
         let vector = PageAnalysis {
@@ -5017,5 +5120,92 @@ mod tests {
             decoded_text_counts(&doc, page_id),
             DecodedTextCounts::default()
         );
+    }
+
+    /// An embedded font program stream exceeding `MAX_STREAM_DECOMPRESSED_BYTES`
+    /// or the remaining shared page budget is refused before inflating past the
+    /// limit, and charges the budget so repeated oversized font streams stop.
+    #[test]
+    fn embedded_font_program_past_stream_bound_is_refused() {
+        use lopdf::dictionary;
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+
+        let oversized_len = crate::MAX_STREAM_DECOMPRESSED_BYTES + 1024;
+        let mut font_stream = lopdf::Stream::new(dictionary! {}, vec![0u8; oversized_len]);
+        font_stream.compress().unwrap();
+        assert!(
+            font_stream.content.len() < 32 * 1024,
+            "compressed payload stays tiny"
+        );
+        let font_file_id = doc.add_object(Object::Stream(font_stream));
+
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => Object::Name(b"OversizedFont".to_vec()),
+            "FontFile2" => Object::Reference(font_file_id),
+        });
+        let cid_font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => Object::Name(b"CIDFontType2".to_vec()),
+            "BaseFont" => Object::Name(b"OversizedFont".to_vec()),
+            "CIDToGIDMap" => Object::Name(b"Identity".to_vec()),
+            "FontDescriptor" => Object::Reference(descriptor_id),
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => Object::Name(b"Type0".to_vec()),
+            "BaseFont" => Object::Name(b"OversizedFont".to_vec()),
+            "Encoding" => Object::Name(b"Identity-H".to_vec()),
+            "DescendantFonts" => vec![Object::Reference(cid_font_id)],
+        };
+        let font_id = doc.add_object(Object::Dictionary(font_dict.clone()));
+        let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf <0001> Tj ET".to_vec(),
+        )));
+
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                },
+                "Contents" => Object::Reference(content_id),
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        // Direct fallback check refuses the oversized font stream and deducts
+        // the per-stream cap from the shared budget.
+        let mut budget = 2 * crate::MAX_STREAM_DECOMPRESSED_BYTES;
+        assert!(!identity_h_font_has_fallback(&font_dict, &doc, &mut budget));
+        assert_eq!(budget, crate::MAX_STREAM_DECOMPRESSED_BYTES);
+
+        // Once the remaining budget reaches 0, subsequent lookups bail out.
+        assert!(!identity_h_font_has_fallback(&font_dict, &doc, &mut budget));
+        assert_eq!(budget, 0);
+
+        // Full page analysis completes cleanly and flags the undecodable font.
+        let analysis = analyze_page_content(&doc, page_id);
+        assert!(analysis.has_identity_h_no_tounicode);
+        assert!(!analysis.has_decodable_text_fonts);
     }
 }
