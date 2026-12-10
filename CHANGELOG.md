@@ -7,6 +7,25 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## Unreleased
+
+### Fixed
+
+- Subset fonts without a space glyph no longer fuse the words of tightly
+  justified lines. Their `Widths` entry at code 32 is the filler written for
+  every unused slot (653 for Source Sans Pro, 500 for Myriad and Minion,
+  against real spaces near 200) or a stray value the `/CharSet` shows is no
+  space; read as the space width, it put the `TJ` word-gap threshold above
+  the line's word gaps. Such a width now counts as unknown, and the 250-unit
+  default applies.
+- Narrow justified cells spread by letter spacing word by word, each word
+  with its own spacing, keep their letters together and their words apart:
+  a glyph-per-string `TJ` run whose junction gaps split into letter gaps and
+  word gaps a space width or more above them takes its word-gap threshold
+  from that step, a closing kern inside a word included. They used to come
+  out letter by letter (`C O M M E R C I A L`), or, after the letter-spaced
+  page repair, as whole words run together.
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.
