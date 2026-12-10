@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
-use crate::glyph_names::glyph_name_to_string;
+use crate::glyph_names::{glyph_name_to_font_string, glyph_name_to_string, private_code_as_byte};
 
 /// pdf.js built-in CMaps, compiled into the binary.
 ///
@@ -261,6 +261,16 @@ fn repair_control_destinations<'p>(
 /// their glyphs by encounter order, so the sorted remap scrambles
 /// characters where the program's own cmap is authoritative.
 ///
+/// `symbol_pua_primary` holds a sparse ToUnicode CMap in the primary role
+/// all the same: see [`speaks_symbol_pua`] — a symbol font's ToUnicode CMap
+/// is sparse because the document uses a handful of its glyphs, not because
+/// it is unreliable, and reading it through the font's repertoire beats any
+/// reading of a subset program whose glyphs are renamed by position. For
+/// the same reason such a fallback is not promoted over a subset remap
+/// either: as the alternative reading it would compete with the private
+/// codes on text score, before the repertoire reads them, and a few
+/// positional letters outscore any private code.
+///
 /// The repair of the control destinations ([`repair_control_destinations`])
 /// runs before this, on the ToUnicode CMap and on its remap; what it fixed
 /// moves with each into whichever role it takes here.
@@ -271,8 +281,9 @@ fn cmap_entry(
     primary_entries: usize,
     obj_num: u32,
     promote: bool,
+    symbol_pua_primary: bool,
 ) -> CMapEntry {
-    if primary_entries < 10 {
+    if primary_entries < 10 && !symbol_pua_primary {
         if let Some(fb) = fallback.take() {
             debug!(
                 "ToUnicode CMap obj={} too sparse ({} entries); using fallback",
@@ -288,7 +299,7 @@ fn cmap_entry(
     // Subset fonts number GIDs by document encounter order, so the sorted
     // sequential remap scrambles characters.  The TrueType cmap table maps
     // the real GID→Unicode and is authoritative.
-    if promote && remapped.is_some() {
+    if promote && remapped.is_some() && !symbol_pua_primary {
         if let Some(ref fb) = fallback {
             let fb_entries = fb.char_map.len() + fb.ranges.len();
             if fb_entries > primary_entries {
@@ -308,6 +319,52 @@ fn cmap_entry(
         remapped,
         fallback,
     }
+}
+
+/// The symbol repertoire a font's `/BaseFont` designates, or `None` for a
+/// font whose glyph repertoire this reader does not know.
+fn font_symbol_family(
+    font_dict: &lopdf::Dictionary,
+) -> Option<crate::extractor::base14::SymbolFamily> {
+    let base_font = font_dict.get(b"BaseFont").ok()?.as_name().ok()?;
+    crate::extractor::base14::symbol_family(&String::from_utf8_lossy(base_font))
+}
+
+/// Whether a font's ToUnicode CMap speaks the font's own codes rather than
+/// text: the font is one whose repertoire is known, and most of what its
+/// CMap maps to is the private-use block U+F000..=U+F0FF that a Windows
+/// symbol cmap exposes code 0xNN at. Such a CMap is the best record of
+/// which glyphs the document used, whatever its size.
+fn speaks_symbol_pua(cmap: &ToUnicodeCMap, font_dict: &lopdf::Dictionary) -> bool {
+    if font_symbol_family(font_dict).is_none() {
+        return false;
+    }
+    let pua = |code: u32| (0xF000..=0xF0FF).contains(&code);
+    let mut entries = 0usize;
+    let mut in_pua = 0usize;
+    for text in cmap.char_map.values() {
+        entries += 1;
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if pua(ch as u32) {
+                in_pua += 1;
+            }
+        }
+    }
+    // A range counts each of its codes, where the sparse test
+    // (`primary_entries`) counts a range once: the question here is what
+    // the codes read as, not how the CMap was written. Only the part of a
+    // range whose destinations fall in the block counts towards it.
+    for &(start, end, base) in &cmap.ranges {
+        let len = u32::from(end.saturating_sub(start)) + 1;
+        entries += len as usize;
+        let last = base.saturating_add(len - 1);
+        let (low, high) = (base.max(0xF000), last.min(0xF0FF));
+        if low <= high {
+            in_pua += (high - low + 1) as usize;
+        }
+    }
+    entries > 0 && in_pua * 2 > entries
 }
 
 /// The codes among `codes` a simple font's `/Differences` name. Such a
@@ -673,6 +730,7 @@ fn font_cmap_entry(
         program.bytes_within(crate::MAX_STREAM_DECOMPRESSED_BYTES)
     });
     let primary_entries = primary.char_map.len() + primary.ranges.len();
+    let symbol_pua_primary = speaks_symbol_pua(&primary, font_dict);
     let sparse = primary_entries < 10;
     let encoding_fallback = build_fallback_tounicode_from_encoding(font_dict, doc);
     let program_fallback = match build.program_fallback {
@@ -716,6 +774,7 @@ fn font_cmap_entry(
         primary_entries,
         obj_num,
         build.promote,
+        symbol_pua_primary,
     )
 }
 
@@ -731,7 +790,9 @@ fn program_fallback_cmap(
 ) -> Option<ToUnicodeCMap> {
     if font_subtype(font_dict)? == b"Type0" {
         let cid_font_dict = identity_type0_descendant(font_dict, doc)?;
-        if let Some(cmap) = program.and_then(build_cmap_from_truetype) {
+        let symbol_font = font_symbol_family(font_dict).is_some();
+        if let Some(cmap) = program.and_then(|data| build_cmap_from_truetype_of(data, symbol_font))
+        {
             if let Some(cid_to_gid) = get_cid_to_gid_map(cid_font_dict, doc) {
                 if let Some(repaired) = build_cmap_with_cid_to_gid_map(&cmap, &cid_to_gid) {
                     debug!(
@@ -754,7 +815,8 @@ fn program_fallback_cmap(
         );
         Some(cmap)
     } else {
-        let cmap = build_simple_cmap_from_truetype(program?)?;
+        let cmap =
+            build_simple_cmap_from_truetype(program?, font_symbol_family(font_dict).is_some())?;
         debug!(
             "Fallback simple font cmap (ToUnicode present) char_map={}",
             cmap.char_map.len()
@@ -2190,8 +2252,15 @@ fn try_remap_subset_cmap<'p>(
 /// For Identity-H CID fonts, CID == GID. The TrueType cmap maps Unicode→GID,
 /// so we reverse it to get GID→Unicode (i.e. CID→Unicode).
 pub fn build_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
+    build_cmap_from_truetype_of(font_data, false)
+}
+
+/// [`build_cmap_from_truetype`] for a font that is, or is not, one of the
+/// symbol families whose repertoire is known (`symbol_font`; see
+/// [`glyph_text`]).
+fn build_cmap_from_truetype_of(font_data: &[u8], symbol_font: bool) -> Option<ToUnicodeCMap> {
     let face = ttf_parser::Face::parse(font_data, 0).ok()?;
-    let gid_to_unicode = build_gid_to_unicode(&face)?;
+    let gid_to_unicode = build_gid_to_unicode(&face, symbol_font)?;
 
     debug!(
         "TrueType cmap: {} GID→Unicode entries",
@@ -2210,9 +2279,25 @@ pub fn build_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
 
 /// Build a single-byte CMap for simple fonts by treating the character code
 /// as a glyph id (best-effort fallback when no usable ToUnicode exists).
-fn build_simple_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
+///
+/// A glyph read as a private-use code point U+F0XX — what a symbol font's
+/// Windows (3,0) cmap and its `uniF0XX` glyph names give — stands for the
+/// font's own code XX. In a font of a known symbol family (`symbol_font`)
+/// it keeps that code point, for the family's repertoire to read
+/// (`extractor::fonts::clean_symbol_pua`), so that a simple Symbol or
+/// Wingdings font decodes the same as a Type0 one; any other font's is
+/// brought back to the byte XX, unless that byte is DEL or a C1 control
+/// ([`strip_pua_text`]).
+fn build_simple_cmap_from_truetype(font_data: &[u8], symbol_font: bool) -> Option<ToUnicodeCMap> {
     let face = ttf_parser::Face::parse(font_data, 0).ok()?;
-    let gid_to_unicode = build_gid_to_unicode(&face)?;
+    let gid_to_unicode = build_gid_to_unicode(&face, symbol_font)?;
+    let read = |text: &String| {
+        if symbol_font {
+            text.clone()
+        } else {
+            strip_pua_text(text)
+        }
+    };
 
     let mut cmap = ToUnicodeCMap::new();
 
@@ -2231,7 +2316,7 @@ fn build_simple_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
                         if let Some(text) = gid_to_unicode.get(&gid.0) {
                             cmap.char_map
                                 .entry(code as u16)
-                                .or_insert_with(|| strip_pua_text(text));
+                                .or_insert_with(|| read(text));
                         }
                     }
                 }
@@ -2250,7 +2335,7 @@ fn build_simple_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
                             if let Some(text) = gid_to_unicode.get(&gid.0) {
                                 cmap.char_map
                                     .entry(code as u16)
-                                    .or_insert_with(|| strip_pua_text(text));
+                                    .or_insert_with(|| read(text));
                             }
                         }
                     }
@@ -2273,7 +2358,7 @@ fn build_simple_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
                             if let Some(text) = gid_to_unicode.get(&gid.0) {
                                 cmap.char_map
                                     .entry(code as u16)
-                                    .or_insert_with(|| strip_pua_text(text));
+                                    .or_insert_with(|| read(text));
                             }
                         }
                     }
@@ -2299,7 +2384,7 @@ fn build_simple_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
                 continue;
             }
             if let Some(name) = face.glyph_name(gid) {
-                if let Some(s) = glyph_name_to_string(name) {
+                if let Some(s) = glyph_name_to_font_string(name, symbol_font) {
                     cmap.char_map.insert(gid_val, s);
                 }
             }
@@ -2318,23 +2403,16 @@ fn build_simple_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
     Some(cmap)
 }
 
-/// Strip Private Use Area F000 offset (Windows Symbol encoding convention).
-/// [`strip_pua_char`] over a glyph's text: a lone private-use code point is
-/// brought back to the byte it stands for, longer texts are left alone.
+/// Strip Private Use Area F000 offset (Windows Symbol encoding convention)
+/// from a glyph's text: a lone private-use code point is brought back to the
+/// byte it stands for ([`private_code_as_byte`], which keeps DEL and the C1
+/// controls as the font's code for `clean_symbol_pua` to read), longer
+/// texts are left alone.
 fn strip_pua_text(text: &str) -> String {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
-        (Some(ch), None) => strip_pua_char(ch).to_string(),
+        (Some(ch), None) => private_code_as_byte(ch).to_string(),
         _ => text.to_string(),
-    }
-}
-
-fn strip_pua_char(ch: char) -> char {
-    let cp = ch as u32;
-    if (0xF000..=0xF0FF).contains(&cp) {
-        char::from_u32(cp - 0xF000).unwrap_or(ch)
-    } else {
-        ch
     }
 }
 
@@ -2343,14 +2421,17 @@ fn strip_pua_char(ch: char) -> char {
 /// names. A name from the Adobe Glyph List or a `uniXXXX`/`uXXXX` form says
 /// what a glyph is more reliably than the private-use code point a symbol
 /// cmap gives it, and names the glyphs the cmap leaves out.
-pub(crate) fn build_gid_to_unicode(face: &ttf_parser::Face<'_>) -> Option<HashMap<u16, String>> {
+pub(crate) fn build_gid_to_unicode(
+    face: &ttf_parser::Face<'_>,
+    symbol_font: bool,
+) -> Option<HashMap<u16, String>> {
     let cmap_chars = cmap_glyph_chars(face);
     let mut gid_to_unicode: HashMap<u16, String> = HashMap::new();
     for gid in (0..face.number_of_glyphs()).chain(cmap_chars.keys().copied()) {
         if gid_to_unicode.contains_key(&gid) {
             continue;
         }
-        if let Some(text) = glyph_text(face, &cmap_chars, gid) {
+        if let Some(text) = glyph_text(face, &cmap_chars, gid, symbol_font) {
             gid_to_unicode.insert(gid, text);
         }
     }
@@ -2389,10 +2470,16 @@ pub(crate) fn cmap_glyph_chars(face: &ttf_parser::Face<'_>) -> HashMap<u16, char
 /// point from the cmap, and a name of several letters (a ligature) reads
 /// as all of them; a glyph with neither reads as nothing. Read per glyph,
 /// so a caller after a few glyphs of a large font pays for those alone.
+///
+/// `symbol_font` says the font is one of the symbol families whose
+/// repertoire is known (Symbol, ZapfDingbats, Wingdings): its `uniF0XX`
+/// names then keep the private code point for that repertoire to read
+/// ([`glyph_name_to_font_string`]).
 pub(crate) fn glyph_text(
     face: &ttf_parser::Face<'_>,
     cmap_chars: &HashMap<u16, char>,
     gid: u16,
+    symbol_font: bool,
 ) -> Option<String> {
     let private_use = |c: char| matches!(c, '\u{E000}'..='\u{F8FF}');
     let from_cmap = cmap_chars.get(&gid).copied();
@@ -2400,7 +2487,7 @@ pub(crate) fn glyph_text(
         return Some(ch.to_string());
     }
     face.glyph_name(ttf_parser::GlyphId(gid))
-        .and_then(glyph_name_to_string)
+        .and_then(|name| glyph_name_to_font_string(name, symbol_font))
         .or_else(|| from_cmap.map(|ch| ch.to_string()))
 }
 
@@ -3487,7 +3574,9 @@ impl FontCMaps {
                 )
             });
             if let Some(data) = font_data.as_deref() {
-                if let Some(cmap) = build_cmap_from_truetype(data) {
+                if let Some(cmap) =
+                    build_cmap_from_truetype_of(data, font_symbol_family(font_dict).is_some())
+                {
                     debug!(
                         "TrueType CMap obj={:<6} (embedded font) char_map={}",
                         lookup_key,
@@ -3637,7 +3726,10 @@ impl FontCMaps {
             }
             if let Ok(stream) = doc.get_object(ff_ref).and_then(Object::as_stream) {
                 if let Ok(data) = stream.decompressed_content() {
-                    if let Some(cmap) = build_simple_cmap_from_truetype(&data) {
+                    if let Some(cmap) = build_simple_cmap_from_truetype(
+                        &data,
+                        font_symbol_family(font_dict).is_some(),
+                    ) {
                         debug!(
                             "Simple font cmap obj={:<6} (embedded font) char_map={}",
                             lookup_key,
@@ -3832,7 +3924,7 @@ mod tests {
             })
             .expect("embedded program");
         let face = ttf_parser::Face::parse(&program, 0).unwrap();
-        let map = build_gid_to_unicode(&face).expect("glyph map");
+        let map = build_gid_to_unicode(&face, false).expect("glyph map");
         for (name, text) in [
             ("f_t", "ft"),
             ("f_f_i", "ffi"),
@@ -4372,6 +4464,7 @@ endbfrange
                 12,
                 0,
                 promote,
+                false,
             )
         };
         let entry = build(false);
@@ -4382,6 +4475,166 @@ endbfrange
         assert_eq!(entry.primary.char_map.len(), 12);
         assert_eq!(entry.remapped.as_ref().map(|c| c.char_map.len()), Some(20));
         assert_eq!(entry.fallback.as_ref().map(|c| c.char_map.len()), Some(12));
+
+        // A CMap that speaks a symbol font's own codes keeps its remap as
+        // the alternative reading, promoted or not: the program's reading
+        // would only compete with the private codes on text score.
+        for promote in [false, true] {
+            let entry = cmap_entry(
+                cmap_of(40..52),
+                Some(cmap_of(1..13)),
+                Some(cmap_of(1..21)),
+                12,
+                0,
+                promote,
+                true,
+            );
+            assert_eq!(entry.primary.char_map.len(), 12, "promote={promote}");
+            assert_eq!(
+                entry.remapped.as_ref().map(|c| c.char_map.len()),
+                Some(12),
+                "promote={promote}"
+            );
+            assert_eq!(
+                entry.fallback.as_ref().map(|c| c.char_map.len()),
+                Some(20),
+                "promote={promote}"
+            );
+        }
+    }
+
+    /// A symbol font's ToUnicode CMap is sparse because the document used
+    /// a handful of its glyphs, and it is still the best record of which
+    /// ones: the reading of a subset program whose glyphs are renamed by
+    /// position must not displace it.
+    #[test]
+    fn a_symbol_fonts_own_sparse_tounicode_cmap_stays_primary() {
+        use lopdf::dictionary;
+        let font = |base_font: &str| {
+            dictionary! {
+                "Type" => "Font", "Subtype" => "Type0",
+                "BaseFont" => base_font, "Encoding" => "Identity-H",
+            }
+        };
+        // Six codes, each read as a private-use code point: Symbol's own
+        // 0xB3, 0xA3, 0x6D, 0x61, 0xB4, 0xB7.
+        let symbol_pua = || {
+            let mut cmap = ToUnicodeCMap::new();
+            cmap.code_byte_length = 2;
+            for (cid, low) in [0xB3_u32, 0xA3, 0x6D, 0x61, 0xB4, 0xB7].iter().enumerate() {
+                let ch = char::from_u32(0xF000 + low).unwrap();
+                cmap.char_map.insert(cid as u16 + 1, ch.to_string());
+            }
+            cmap.refresh_gap_fills();
+            cmap
+        };
+        // The same font's glyphs renamed by position, as a Word subset
+        // writes them: a reading of the program spells the first codes of
+        // the repertoire whatever the document used.
+        let positional = || {
+            let mut cmap = ToUnicodeCMap::new();
+            cmap.code_byte_length = 2;
+            for cid in 1..=6_u16 {
+                cmap.char_map
+                    .insert(cid, char::from(b'!' + cid as u8).to_string());
+            }
+            cmap.refresh_gap_fills();
+            cmap
+        };
+        let entry = |dict: &lopdf::Dictionary| {
+            let cmap = symbol_pua();
+            let pua_primary = speaks_symbol_pua(&cmap, dict);
+            (
+                pua_primary,
+                cmap_entry(cmap, None, Some(positional()), 6, 0, false, pua_primary),
+            )
+        };
+
+        // A known repertoire, codes in the private-use block: primary.
+        for name in ["ABCDEF+Symbol", "SymbolMT", "Wingdings-Regular"] {
+            let (pua_primary, entry) = entry(&font(name));
+            assert!(pua_primary, "{name}");
+            assert_eq!(
+                entry.primary.char_map.get(&1).map(String::as_str),
+                Some("\u{F0B3}"),
+                "{name} should keep its own CMap primary"
+            );
+            assert!(entry.remapped.is_none());
+        }
+
+        // A font whose repertoire is unknown, and Wingdings 2, which is a
+        // different font: the sparse CMap yields the primary role as before.
+        for name in ["ABCDEF+TimesNewRomanPSMT", "Wingdings2"] {
+            let (pua_primary, entry) = entry(&font(name));
+            assert!(!pua_primary, "{name}");
+            assert_eq!(
+                entry.primary.char_map.get(&1).map(String::as_str),
+                Some("\""),
+                "{name} should hand the primary role to the fallback"
+            );
+            assert!(entry.remapped.is_some());
+        }
+    }
+
+    /// `speaks_symbol_pua` asks two things: a repertoire this reader knows,
+    /// and a CMap that mostly speaks that font's own codes.
+    #[test]
+    fn a_symbol_fonts_cmap_of_real_characters_does_not_count_as_its_own_codes() {
+        use lopdf::dictionary;
+        let font = dictionary! {
+            "Type" => "Font", "Subtype" => "Type0",
+            "BaseFont" => "ABCDEF+Symbol", "Encoding" => "Identity-H",
+        };
+        let cmap_of = |texts: &[&str]| {
+            let mut cmap = ToUnicodeCMap::new();
+            cmap.code_byte_length = 2;
+            for (i, text) in texts.iter().enumerate() {
+                cmap.char_map.insert(i as u16 + 1, (*text).to_string());
+            }
+            cmap.refresh_gap_fills();
+            cmap
+        };
+        // A generator that resolved the glyphs itself: nothing to re-read.
+        assert!(!speaks_symbol_pua(
+            &cmap_of(&["\u{2265}", "\u{2264}", "\u{03B1}"]),
+            &font
+        ));
+        // A majority of the font's own codes: its repertoire reads them.
+        assert!(speaks_symbol_pua(
+            &cmap_of(&["\u{F0B3}", "\u{F0A3}", "\u{2265}"]),
+            &font
+        ));
+        // Half is not a majority.
+        assert!(!speaks_symbol_pua(
+            &cmap_of(&["\u{F0B3}", "\u{2265}"]),
+            &font
+        ));
+        // An empty CMap says nothing.
+        assert!(!speaks_symbol_pua(&cmap_of(&[]), &font));
+
+        // A range counts each code whose destination falls in the block,
+        // a range that runs past its end included.
+        let ranges_of = |ranges: &[(u16, u16, u32)]| {
+            let mut cmap = ToUnicodeCMap::new();
+            cmap.code_byte_length = 2;
+            cmap.ranges = ranges.to_vec();
+            cmap
+        };
+        // Ten codes, F0F8..=F101: eight in the block.
+        assert!(speaks_symbol_pua(&ranges_of(&[(1, 10, 0xF0F8)]), &font));
+        // Ten codes, F0FC..=F105: four in the block.
+        assert!(!speaks_symbol_pua(&ranges_of(&[(1, 10, 0xF0FC)]), &font));
+        // Ten codes, EFFA..=F003: four in the block.
+        assert!(!speaks_symbol_pua(&ranges_of(&[(1, 10, 0xEFFA)]), &font));
+        // Ten codes, EFF8..=F001: two in the block, plus four entries of
+        // the font's own codes: six of fourteen.
+        let mut mixed = ranges_of(&[(1, 10, 0xEFF8)]);
+        for (code, low) in [(20_u16, 0xB3_u32), (21, 0xA3), (22, 0x6D), (23, 0x61)] {
+            mixed
+                .char_map
+                .insert(code, char::from_u32(0xF000 + low).unwrap().to_string());
+        }
+        assert!(!speaks_symbol_pua(&mixed, &font));
     }
 
     /// The program is decompressed and read for a control destination only

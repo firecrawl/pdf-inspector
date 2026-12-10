@@ -7,6 +7,74 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## Unreleased
+
+### Fixed
+
+- A character painted in Symbol, Wingdings or ZapfDingbats is read through
+  that font's own repertoire instead of by its byte value. Word writes such
+  a font's byte `0xNN` as U+F0NN, both in the font's ToUnicode map and in
+  its embedded program, and the private-use code was mapped to U+00NN
+  whatever the font was: `≥` read as `³`, `≤` as `£`, `µ` as `m`, `α` as
+  `a`, `×` as `´`, a Wingdings arrow (`🡪`) as `à` and a Wingdings
+  arrowhead (`⮚`) as `Ø`. Symbol and ZapfDingbats use the built-in
+  encodings the crate already carried; Wingdings uses a new table. The
+  family is recognised under a subset prefix, a Type0 CMap suffix
+  (`-Identity-H`) and a style suffix (`,Bold`, `-Regular`). The reading is
+  the same through `extract_text_with_positions`, the Markdown conversion
+  and `extract_text_in_regions_mem`, and the same for a simple font as for
+  a Type0 one.
+- A symbol font whose ToUnicode map holds fewer than ten entries keeps that
+  map when the entries are its own private-use codes, where the embedded
+  program's glyph names took precedence. Word's subsets are renamed by
+  position (`s001`, `s023`, `s053`), so those names read a bullet as `!`,
+  `±` as `#` and `µ` as `∃`. What decides is the map's destinations, not
+  the glyph names: a map that gives the characters themselves reads as
+  before, whatever the program calls its glyphs.
+- A private-use code no longer becomes a control character. In a known
+  family a code with no glyph or no Unicode equivalent keeps its private-use
+  code point. For any other font, U+F080 to U+F09F read as the Windows-1252
+  character where U+0080 to U+009F are C1 controls, as a simple font's bytes
+  already did (U+F09F reads `Ÿ` where a Type0 font gave U+009F), and U+F07F
+  and the five codes Windows-1252 leaves unassigned keep their private-use
+  code point. The same holds for the font's code in a `uniF07F` to
+  `uniF09F` glyph name and in an embedded TrueType program's Windows symbol
+  cmap: those used to become DEL or a C1 control before the font was
+  looked at, which reached the caller for DEL and the five unassigned codes
+  in any font, and for the whole range in a font whose name contains
+  `symbol`, `math`, `dingbat` or `emoji`, for which the Windows-1252 pass
+  is skipped.
+- A list whose bullet is the Wingdings small square (`▪`, `0xA7`) or circle
+  (`⭘`, `0xA1`) of Word's bullet library is still a Markdown list. Both
+  used to read as `•`; every check that takes `•` for a list marker now
+  takes them too.
+
+### Changed
+
+- `TextItem::legacy_symbol_rewrite` (Node: `legacySymbolRewrite`) marks the
+  font-blind fallback alone. It is no longer set when a known symbol
+  family's own encoding table resolved the private-use code, because that
+  reading is not a guess, nor when a code is left as its private-use code
+  point. It is still set for a font whose repertoire is unknown, now also
+  where such a font's `uniF080` to `uniF09F` glyph name or symbol-cmap code
+  reads as its Windows-1252 character (`…`, `Ÿ`): that reading is the same
+  guess, where the code used to become a C1 control that a later pass
+  rewrote without setting the flag.
+- The four codes the fallback aliased regardless of the font — `0xA1`,
+  `0xA7` and `0xB7` to a bullet, `0xFC` to a check mark — now follow the
+  font. In Symbol that makes `0xA1` `ϒ` and `0xA7` `♣`, their values in
+  Adobe's Symbol encoding, and `0xFC` Adobe's private-use U+F8FC, since
+  Adobe's Symbol has a brace piece there and no check mark; in Wingdings
+  `0xFC` is the check mark, and `0xA7` and `0xA1` are the square and the
+  circle Word's bulleted lists use. Symbol's `0xB7`, the bullet of a Word
+  bulleted list, is unchanged.
+- In a font of a known family, a `uniF0XX` glyph name — in `/Differences`,
+  in a Type 1 program's built-in encoding or in an embedded program — is
+  read through the family's table as well, each group of a name of several
+  (`uniF041F042`) and each component (`uniF0B7_uniF0A7`) included. Any
+  other font's glyph names read as before but for `uniF07F` to `uniF09F`
+  (see Fixed), and the public `glyph_names` module is unchanged.
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.

@@ -268,6 +268,8 @@ fn is_structural_line(text: &str) -> bool {
         || t.starts_with("- ")
         || t.starts_with("* ")
         || t.starts_with("• ")
+        || t.starts_with("▪ ")
+        || t.starts_with("⭘ ")
         || numbered
         || starts_with_paren_marker(t)
 }

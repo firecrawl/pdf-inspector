@@ -487,7 +487,7 @@ fn rule_strikes_item(rule: &Rule, item: &TextItem) -> bool {
 fn is_bare_list_marker(text: &str) -> bool {
     matches!(
         text.trim(),
-        "•" | "◦" | "▪" | "▫" | "‣" | "⁃" | "●" | "○" | "■" | "□" | "-" | "*"
+        "•" | "◦" | "▪" | "▫" | "‣" | "⁃" | "●" | "○" | "■" | "□" | "⭘" | "-" | "*"
     )
 }
 
