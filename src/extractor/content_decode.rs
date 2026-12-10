@@ -19,6 +19,22 @@ pub(crate) const MAX_PAGE_OPERATIONS: usize = 1_000_000;
 /// runs a few MB at most; the bound is deliberately far above that.
 pub(crate) const MAX_PAGE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 
+/// Decompress `stream` bounded by `limit` bytes. A filtered stream that
+/// inflates beyond `limit` is rejected with `None` before allocating further.
+/// A stream without a filter, or one that fails decoding for another reason,
+/// is read as its raw bytes if they fit within `limit`.
+pub(crate) fn decompressed_within(stream: &lopdf::Stream, limit: usize) -> Option<Vec<u8>> {
+    let raw_within = || (stream.content.len() <= limit).then(|| stream.content.clone());
+    if stream.dict.get(b"Filter").is_err() {
+        return raw_within();
+    }
+    match stream.decompressed_content_with_limit(limit) {
+        Ok(content) => Some(content),
+        Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => None,
+        Err(_) => raw_within(),
+    }
+}
+
 /// Decode `data` unless it contains more than `max_operations` operators.
 ///
 /// Returns `Ok(None)` when the stream exceeds the cap, so callers can skip
@@ -331,5 +347,31 @@ mod tests {
         assert!(decode_content_bounded(&data, MAX_PAGE_OPERATIONS)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn decompressed_within_enforces_limit_and_fallback_rules() {
+        let payload = vec![b'a'; 1024];
+        let mut deflated = lopdf::Stream::new(lopdf::dictionary! {}, payload.clone());
+        deflated.compress().unwrap();
+        assert!(deflated.content.len() < payload.len());
+        assert!(decompressed_within(&deflated, payload.len() - 1).is_none());
+        assert_eq!(decompressed_within(&deflated, payload.len()), Some(payload));
+
+        let raw = vec![1u8, 2, 3, 4];
+        let raw_stream = lopdf::Stream::new(lopdf::dictionary! {}, raw.clone());
+        assert_eq!(
+            decompressed_within(&raw_stream, raw.len()),
+            Some(raw.clone())
+        );
+        assert!(decompressed_within(&raw_stream, raw.len() - 1).is_none());
+
+        let mut invalid_filtered = lopdf::Stream::new(
+            lopdf::dictionary! { "Filter" => "UnsupportedFilter" },
+            raw.clone(),
+        );
+        assert_eq!(decompressed_within(&invalid_filtered, raw.len()), Some(raw));
+        invalid_filtered.content.push(5);
+        assert!(decompressed_within(&invalid_filtered, 4).is_none());
     }
 }
