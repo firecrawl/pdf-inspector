@@ -3718,7 +3718,12 @@ impl FontCMaps {
                 continue;
             }
             // Collect fonts from this Form XObject's Resources
-            if let Ok(form_resources) = stream.dict.get(b"Resources").and_then(Object::as_dict) {
+            // /Resources may be an inline dictionary or an indirect reference.
+            if let Ok(form_resources) = stream
+                .dict
+                .get_deref(b"Resources", doc)
+                .and_then(Object::as_dict)
+            {
                 // Extract font dict from the Form's resources
                 let font_dict_obj = match form_resources.get(b"Font") {
                     Ok(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_dict).ok(),
@@ -3784,6 +3789,98 @@ fn build_fallback_cmap_for_simple(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression for #398: a Form XObject's `/Resources` entry can be an
+    /// indirect reference to a dictionary rather than an inline
+    /// dictionary — both are valid per spec. Builds a minimal PDF with a
+    /// page → Form XObject → indirect `/Resources` → Type0 font with a
+    /// ToUnicode CMap, and confirms `FontCMaps::from_doc` still discovers
+    /// that CMap.
+    #[test]
+    fn form_xobject_with_indirect_resources_discovers_tounicode_cmap() {
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+
+        let cmap_content = b"\
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000><FFFF>
+endcodespacerange
+1 beginbfchar
+<0003> <0041>
+endbfchar
+endcmap"
+            .to_vec();
+        let tounicode_id =
+            doc.add_object(Object::Stream(Stream::new(dictionary! {}, cmap_content)));
+
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => Object::Name(b"Type0".to_vec()),
+            "BaseFont" => Object::Name(b"ABCDEF+Test".to_vec()),
+            "Encoding" => Object::Name(b"Identity-H".to_vec()),
+            "ToUnicode" => Object::Reference(tounicode_id),
+        });
+
+        // The Form's /Resources is stored as an indirect reference to a
+        // dictionary — the case the old inline-only lookup silently
+        // skipped.
+        let form_resources_id = doc.add_object(Object::Dictionary(dictionary! {
+            "Font" => dictionary! {
+                "F1" => Object::Reference(font_id),
+            },
+        }));
+
+        let form_stream_content = b"BT /F1 12 Tf (test) Tj ET".to_vec();
+        let mut form_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => Object::Name(b"Form".to_vec()),
+            "Resources" => Object::Reference(form_resources_id),
+        };
+        form_dict.set("Length", form_stream_content.len() as i64);
+        let form_id = doc.add_object(Object::Stream(Stream::new(form_dict, form_stream_content)));
+
+        let page_resources = dictionary! {
+            "XObject" => dictionary! {
+                "X1" => Object::Reference(form_id),
+            },
+        };
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Resources" => page_resources,
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let cmaps = FontCMaps::from_doc(&doc);
+        let entry = cmaps.get_by_obj(tounicode_id.0);
+        assert!(
+            entry.is_some(),
+            "ToUnicode CMap on a Form XObject font should be discovered even when \
+             the Form's /Resources is an indirect reference"
+        );
+        assert_eq!(entry.unwrap().primary.lookup(0x0003), Some("A".to_string()));
+    }
 
     #[test]
     fn builtin_cmaps_are_embedded_in_the_binary() {
