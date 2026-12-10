@@ -359,6 +359,18 @@ pub struct VectorGridDetectionJs {
     pub cell_bboxes: Vec<Vec<f64>>,
 }
 
+/// One page's vector ruling segments, in top-left PDF points relative to the
+/// visible page box. Each segment is `[x1, y1, x2, y2, kind]`, kind 0 = stroked
+/// line, 1 = thin rectangle read as a line, 2 = edge of a larger rectangle.
+#[napi(object)]
+pub struct PageRulingsJs {
+    pub page: u32,
+    pub width: f64,
+    pub height: f64,
+    pub rotated: bool,
+    pub segments: Vec<Vec<f64>>,
+}
+
 /// Options for one-call native extraction with selective OCR.
 #[napi(object)]
 #[derive(Clone)]
@@ -1637,5 +1649,39 @@ pub fn extract_pages_markdown_async(
     AsyncTask::new(ExtractPagesMarkdownTask {
         bytes: buffer.to_vec(),
         pages,
+    })
+}
+
+/// Vector ruling segments (stroked lines and rectangle edges) for each
+/// requested 0-indexed page, in top-left PDF points relative to the visible
+/// page box. Rotated pages report `rotated: true` and no segments.
+#[napi]
+pub fn extract_page_rulings(buffer: Buffer, pages: Vec<u32>) -> Result<Vec<PageRulingsJs>> {
+    let bytes: Vec<u8> = buffer.to_vec();
+    catch_panic("extract_page_rulings", move || {
+        let result = pdf_inspector::extract_page_rulings_mem(&bytes, &pages)
+            .map_err(|e| to_napi_err(e, "extract_page_rulings"))?;
+        Ok(result
+            .into_iter()
+            .map(|p| PageRulingsJs {
+                page: p.page,
+                width: p.width as f64,
+                height: p.height as f64,
+                rotated: p.rotated,
+                segments: p
+                    .segments
+                    .into_iter()
+                    .map(|s| {
+                        vec![
+                            s.x1 as f64,
+                            s.y1 as f64,
+                            s.x2 as f64,
+                            s.y2 as f64,
+                            s.kind as f64,
+                        ]
+                    })
+                    .collect(),
+            })
+            .collect())
     })
 }

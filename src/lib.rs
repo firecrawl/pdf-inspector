@@ -43,6 +43,7 @@ pub mod markdown;
 pub mod math;
 mod overlong_numerals;
 pub mod process_mode;
+pub mod rulings;
 pub mod structure_tree;
 pub mod tables;
 mod text_quality;
@@ -71,6 +72,9 @@ pub use markdown::{
 };
 pub use math::{extract_math_latex_in_regions_mem, MathGate, MathRegionLatex, PageMathRegions};
 pub use process_mode::ProcessMode;
+pub use rulings::{
+    extract_page_rulings_mem, extract_region_rulings_mem, PageRulings, RulingSegment,
+};
 pub use types::{BoldSource, LayoutComplexity, PdfLine, PdfRect, TextItem};
 
 use lopdf::Document;
