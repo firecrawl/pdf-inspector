@@ -395,6 +395,15 @@ fn remove_page_numbers(text: &str) -> String {
     result.join("\n")
 }
 
+/// Number of '(' a candidate URL opens without closing. The URL scanner stops
+/// at ')', so a balanced pair ("/wiki/Foo_(bar)") is the one case where the
+/// stop is premature and the trailing ')' belongs to the URL.
+fn url_unclosed_parens(url: &str) -> usize {
+    let opens = url.chars().filter(|&c| c == '(').count();
+    let closes = url.chars().filter(|&c| c == ')').count();
+    opens.saturating_sub(closes)
+}
+
 /// Convert URLs to markdown links
 fn format_urls(text: &str) -> String {
     use once_cell::sync::Lazy;
@@ -408,7 +417,49 @@ fn format_urls(text: &str) -> String {
 
     for mat in URL_RE.find_iter(text) {
         let start = mat.start();
-        let url = mat.as_str();
+        // Wikipedia-style URLs embed balanced parentheses ("/wiki/Foo_(bar)").
+        // The character class stops at the first ')', so the match used to be
+        // truncated there and the closing parenthesis was left dangling after
+        // the generated link, producing a destination that does not resolve.
+        // Re-absorb one ')' per '(' the match opened and did not close.
+        let mut end = mat.end();
+        let mut unclosed = url_unclosed_parens(&text[start..end]);
+        while unclosed > 0 && text[end..].starts_with(')') {
+            end += 1;
+            unclosed -= 1;
+        }
+        // The regex stops at the first ')', so anything after a balanced pair
+        // (a query string, fragment or further path) was left out of the match.
+        // Keep scanning while tracking paren depth so ".../Foo_(bar)?oldid=1"
+        // is linked as a whole instead of dropping the query.
+        while end < text.len() {
+            let c = text[end..].chars().next().unwrap();
+            if c == '(' {
+                unclosed += 1;
+                end += c.len_utf8();
+            } else if c == ')' {
+                if unclosed > 0 {
+                    unclosed -= 1;
+                    end += 1;
+                } else {
+                    break;
+                }
+            } else if c.is_whitespace() || c == '<' || c == '>' || c == ']' {
+                break;
+            } else {
+                end += c.len_utf8();
+            }
+        }
+        // Sentence punctuation is not part of the URL.
+        while end > start {
+            let last = text[..end].chars().last().unwrap();
+            if matches!(last, '.' | ',' | ';') {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let url = &text[start..end];
 
         // Check if this URL is already in a markdown link by looking at preceding chars
         // Use safe character boundary checking for multi-byte UTF-8
@@ -461,10 +512,10 @@ fn format_urls(text: &str) -> String {
             }
             pos
         };
-        let safe_end = if text.is_char_boundary(mat.end()) {
-            mat.end()
+        let safe_end = if text.is_char_boundary(end) {
+            end
         } else {
-            let mut pos = mat.end();
+            let mut pos = end;
             while pos < text.len() && !text.is_char_boundary(pos) {
                 pos += 1;
             }
@@ -957,5 +1008,42 @@ mod tests {
     fn test_format_urls_no_urls() {
         let input = "No links here";
         assert_eq!(format_urls(input), input);
+    }
+
+    #[test]
+    fn test_format_urls_keeps_balanced_parentheses() {
+        // Wikipedia-style URLs embed balanced parentheses. The URL character
+        // class stops at ')', so the match was truncated at "Foo_(bar" and the
+        // closing parenthesis was left dangling after the generated link: the
+        // emitted destination no longer resolves.
+        let input = "See https://en.wikipedia.org/wiki/Foo_(bar) for details.";
+        let result = format_urls(input);
+        assert_eq!(
+            result,
+            "See [https://en.wikipedia.org/wiki/Foo_(bar)](https://en.wikipedia.org/wiki/Foo_(bar)) for details."
+        );
+    }
+
+    #[test]
+    fn test_format_urls_keeps_query_after_balanced_parentheses() {
+        // The balanced ')' can be followed by a query or fragment. Stopping at
+        // the ')' used to drop "?oldid=1", so the link pointed at the wrong page.
+        let input = "See https://en.wikipedia.org/wiki/Foo_(bar)?oldid=1#top for details.";
+        let result = format_urls(input);
+        assert_eq!(
+            result,
+            "See [https://en.wikipedia.org/wiki/Foo_(bar)?oldid=1#top](https://en.wikipedia.org/wiki/Foo_(bar)?oldid=1#top) for details."
+        );
+    }
+
+    #[test]
+    fn test_format_urls_trailing_punctuation_after_parentheses() {
+        // A sentence-ending period after a balanced URL must not enter the link.
+        let input = "Read https://en.wikipedia.org/wiki/Foo_(bar).";
+        let result = format_urls(input);
+        assert_eq!(
+            result,
+            "Read [https://en.wikipedia.org/wiki/Foo_(bar)](https://en.wikipedia.org/wiki/Foo_(bar))."
+        );
     }
 }
