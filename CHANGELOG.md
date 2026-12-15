@@ -11,9 +11,10 @@ version and date. Earlier releases are described in their
 
 ### Fixed
 
-- A sparse ToUnicode CMap fills gaps in a simple font's embedded glyph
-  names. The regression example decodes to `coee`, then to `xoee` when
-  the embedded font names the first glyph `x`.
+- A simple font's sparse ToUnicode CMap is read before the base
+  encoding and unreadable `/Differences` names, so its codes no longer
+  read as raw byte values: a heading set by macOS Quartz read `CÔNG TY`
+  as `CÔ!G TY`. A code it maps to a control character reads as U+FFFD.
 
 ## [1.27.2] - 2026-12-03
 
