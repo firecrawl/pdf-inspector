@@ -11,6 +11,7 @@ pub(crate) mod fonts;
 pub(crate) mod geometry;
 mod layout;
 mod links;
+pub(crate) mod math_glyphs;
 pub(crate) mod page_box;
 pub(crate) mod page_parts;
 mod reading_order;
@@ -35,6 +36,7 @@ use content_stream::extract_page_text_items_with_options;
 pub(crate) use content_stream::TextExtractionOptions;
 pub(crate) use display_frame::DisplayPage;
 pub use display_frame::PositionFrame;
+pub(crate) use xobjects::MAX_FORM_XOBJECT_DEPTH;
 
 /// Options of the positioned-text and region APIs, taken by their
 /// `_with_options` variants ([`extract_text_with_positions_mem_with_options`],
@@ -982,7 +984,7 @@ fn suppress_table_underlines(
 ) {
     if !items
         .iter()
-        .any(|item| item.is_underline || item.is_strikeout)
+        .any(|item| item.is_underline || item.layout_strikeout)
     {
         return;
     }
@@ -1032,10 +1034,15 @@ fn suppress_table_underlines(
         }
     }
 
+    // A cell's bottom border sits in the underline window, but no border
+    // crosses the middle of a cell's glyphs, so a strikethrough inside a
+    // table (a struck value, or a redline page whose rules read as a grid)
+    // is kept as a decoration. It stays out of layout evidence, which never
+    // saw strikes inside ruled tables.
     for index in table_item_indices {
         if let Some(item) = items.get_mut(index) {
             item.is_underline = false;
-            item.is_strikeout = false;
+            item.layout_strikeout = false;
         }
     }
 }
@@ -1577,7 +1584,7 @@ fn tracked_run_space_floor(group: &[&TextItem], start: usize) -> Option<(usize, 
         if next.is_bold != first.is_bold
             || next.is_italic != first.is_italic
             || next.is_underline != first.is_underline
-            || next.is_strikeout != first.is_strikeout
+            || next.layout_strikeout != first.layout_strikeout
         {
             break;
         }
@@ -2368,9 +2375,11 @@ fn merge_text_items_with_clips(
                 }
                 // Preserve the existing join behavior at non-bold style
                 // boundaries, including italic fragments within formulas.
+                // Strikes kept only as decorations (see
+                // `TextItem::layout_strikeout`) don't split a run.
                 if next.is_italic != first.is_italic
                     || next.is_underline != first.is_underline
-                    || next.is_strikeout != first.is_strikeout
+                    || next.layout_strikeout != first.layout_strikeout
                 {
                     break;
                 }
@@ -2558,6 +2567,7 @@ fn merge_text_items_with_clips(
                 render_mode: first.render_mode,
                 is_underline: first.is_underline,
                 is_strikeout: first.is_strikeout,
+                layout_strikeout: first.layout_strikeout,
                 rotation: first.rotation,
                 advance_known: first.advance_known,
                 item_type: first.item_type.clone(),
@@ -2759,6 +2769,7 @@ mod tests {
             render_mode: None,
             is_underline: false,
             is_strikeout: false,
+            layout_strikeout: false,
             rotation: 0.0,
             advance_known: true,
             item_type: ItemType::Text,
@@ -3272,7 +3283,10 @@ mod tests {
             match style {
                 0 => first.is_italic = true,
                 1 => first.is_underline = true,
-                _ => first.is_strikeout = true,
+                _ => {
+                    first.is_strikeout = true;
+                    first.layout_strikeout = true;
+                }
             }
             let merged = merge_text_items(vec![first, make_merge_item("Body", 125.2, 24.0)]);
             assert_eq!(merged.len(), 2);
@@ -3418,7 +3432,7 @@ mod tests {
     }
 
     #[test]
-    fn suppress_table_underlines_clears_line_detected_table_items() {
+    fn suppress_table_underlines_clears_underlines_but_keeps_strikeouts() {
         let mut items = vec![
             make_merge_item("H1", 125.0, 20.0),
             make_merge_item("H2", 225.0, 20.0),
@@ -3432,6 +3446,7 @@ mod tests {
         for item in &mut items {
             item.is_underline = true;
             item.is_strikeout = true;
+            item.layout_strikeout = true;
         }
         let lines = vec![
             make_line(100.0, 500.0, 300.0, 500.0),
@@ -3445,7 +3460,16 @@ mod tests {
         suppress_table_underlines(&mut items, &[], &lines, 1);
 
         assert!(items.iter().all(|item| !item.is_underline));
-        assert!(items.iter().all(|item| !item.is_strikeout));
+        assert!(items.iter().all(|item| item.is_strikeout));
+        assert!(items.iter().all(|item| !item.layout_strikeout));
+
+        for item in &mut items {
+            item.layout_strikeout = true;
+        }
+        suppress_table_underlines(&mut items, &[], &lines, 1);
+        assert!(items
+            .iter()
+            .all(|item| item.is_strikeout && !item.layout_strikeout));
     }
 
     #[test]
@@ -3472,6 +3496,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -3499,6 +3524,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -3526,6 +3552,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4323,6 +4350,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4350,6 +4378,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4377,6 +4406,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4415,6 +4445,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4442,6 +4473,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4469,6 +4501,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4509,6 +4542,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4556,6 +4590,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4604,6 +4639,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4631,6 +4667,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4658,6 +4695,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4693,6 +4731,7 @@ mod tests {
             render_mode: None,
             is_underline: false,
             is_strikeout: false,
+            layout_strikeout: false,
             rotation: 0.0,
             advance_known: true,
             item_type: ItemType::Text,
@@ -4843,6 +4882,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4870,6 +4910,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4907,6 +4948,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4934,6 +4976,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -4987,6 +5030,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -5044,6 +5088,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -5101,6 +5146,7 @@ mod tests {
                 render_mode: None,
                 is_underline: false,
                 is_strikeout: false,
+                layout_strikeout: false,
                 rotation: 0.0,
                 advance_known: true,
                 item_type: ItemType::Text,
@@ -5151,6 +5197,7 @@ mod tests {
             render_mode: None,
             is_underline: false,
             is_strikeout: false,
+            layout_strikeout: false,
             rotation: 0.0,
             advance_known: true,
             item_type: ItemType::Text,

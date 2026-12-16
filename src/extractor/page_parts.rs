@@ -122,7 +122,7 @@ pub(crate) fn document_extraction(
 }
 
 const MAGIC: &[u8; 4] = b"PDFi";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 impl PagesExtraction {
     /// These pages as bytes that [`Self::from_bytes`] reads back unchanged,
@@ -350,6 +350,7 @@ impl Writer {
             render_mode,
             is_underline,
             is_strikeout,
+            layout_strikeout,
             item_type,
             mcid,
             baseline_shift,
@@ -392,6 +393,7 @@ impl Writer {
         }
         self.bool(*is_underline);
         self.bool(*is_strikeout);
+        self.bool(*layout_strikeout);
         match item_type {
             ItemType::Text => self.u8(0),
             ItemType::Image => self.u8(1),
@@ -511,6 +513,7 @@ impl Reader<'_> {
             render_mode: if self.bool()? { Some(self.u8()?) } else { None },
             is_underline: self.bool()?,
             is_strikeout: self.bool()?,
+            layout_strikeout: self.bool()?,
             item_type: match self.u8()? {
                 0 => ItemType::Text,
                 1 => ItemType::Image,
@@ -720,6 +723,7 @@ mod tests {
                     render_mode: Some(2),
                     is_underline: true,
                     is_strikeout: false,
+                    layout_strikeout: true,
                     item_type: ItemType::Link("https://example.com/a?b=c".to_string()),
                     mcid: Some(-9_000_000_000),
                     baseline_shift: -3.5,
@@ -747,6 +751,7 @@ mod tests {
                     render_mode: None,
                     is_underline: false,
                     is_strikeout: true,
+                    layout_strikeout: false,
                     item_type: ItemType::Image,
                     mcid: None,
                     baseline_shift: 0.0,
