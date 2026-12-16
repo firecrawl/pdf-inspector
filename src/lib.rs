@@ -435,6 +435,18 @@ pub(crate) fn extract_pages_markdown_loaded_reusing(
     .map(|extraction| extraction.result)
 }
 
+/// [`detect_pdf_mem`] and [`extract_pages_markdown_mem`] for every page, from one load of the
+/// document and one analysis of each page.
+pub fn detect_and_extract_pages_mem(
+    buffer: &[u8],
+) -> Result<(PdfProcessResult, PagesExtractionResult), PdfError> {
+    validate_pdf_bytes(buffer)?;
+    let (doc, page_count) = load_document_from_mem_with_password(buffer, None)?;
+    let (detected, analyses) = detect_loaded_keeping_analyses(&doc, page_count)?;
+    let extracted = extract_pages_markdown_loaded_reusing(&doc, page_count, None, Some(&analyses))?;
+    Ok((detected, extracted))
+}
+
 /// The items of some of a loaded document's pages (from 0), as bytes for
 /// [`extract_pages_markdown_loaded_from_items`]. Extracting a document's
 /// items is most of its Markdown's time and each page's depend on no other

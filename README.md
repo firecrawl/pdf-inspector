@@ -1,5 +1,7 @@
 # pdf-inspector
 
+> **This is VectifyAI's fork of [firecrawl/pdf-inspector](https://github.com/firecrawl/pdf-inspector).** It extracts and analyzes pages in parallel, reuses one load of a document across calls, and can split a document's extraction between processes. What it extracts is the same as upstream's. It is not published to PyPI, crates.io or npm: the packages below are upstream's.
+
 [![Crates.io](https://img.shields.io/crates/v/pdf-inspector.svg)](https://crates.io/crates/pdf-inspector)
 [![npm](https://img.shields.io/npm/v/@firecrawl/pdf-inspector.svg)](https://www.npmjs.com/package/@firecrawl/pdf-inspector)
 [![PyPI](https://img.shields.io/pypi/v/pdf-inspector.svg)](https://pypi.org/project/pdf-inspector/)
