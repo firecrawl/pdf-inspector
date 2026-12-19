@@ -508,7 +508,7 @@ pub(crate) fn detect_from_document(
 
     // Explain each OCR-flagged page. Pages we analyzed get a signal-derived
     // reason. Pages flagged only by whole-document classification — the
-    // pages a sample left out of a Scanned/ImageBased document — are still
+    // pages a sample left out of a Scanned document — are still
     // read for the one signal the byte scan alone gives, so a text layer
     // nobody sees is named wherever it is; the font and path signals come
     // from the full analysis and stay with the sampled pages, so such a
