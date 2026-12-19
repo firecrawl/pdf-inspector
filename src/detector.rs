@@ -91,7 +91,7 @@ pub struct PdfTypeResult {
     /// True when images provide essential context (e.g., template-based PDFs)
     pub ocr_recommended: bool,
     /// 1-indexed page numbers that need OCR (image-only or insufficient text).
-    /// Empty for TextBased. All pages for Scanned/ImageBased. Specific pages for Mixed.
+    /// Empty for TextBased. All pages for Scanned. Specific pages for ImageBased/Mixed.
     pub pages_needing_ocr: Vec<u32>,
     /// Per-page explanation for `pages_needing_ocr`: 1-indexed page → reason
     /// codes (`scanned`, `no_text`, `vector_text`, `invisible_text_layer`,
@@ -430,8 +430,8 @@ pub(crate) fn detect_from_document(
     // Phase 2: Build per-page OCR list
     let mut pages_needing_ocr = match pdf_type {
         PdfType::TextBased => Vec::new(),
-        PdfType::Scanned | PdfType::ImageBased => (1..=total_pages).collect(),
-        PdfType::Mixed => {
+        PdfType::Scanned => (1..=total_pages).collect(),
+        PdfType::Mixed | PdfType::ImageBased => {
             let mut ocr_pages = Vec::new();
             for page_num in 1..=total_pages {
                 let analysis = if let Some(cached) = analysis_cache.get(&page_num) {
@@ -509,7 +509,7 @@ pub(crate) fn detect_from_document(
 
     // Explain each OCR-flagged page. Pages we analyzed get a signal-derived
     // reason. Pages flagged only by whole-document classification — the
-    // pages a sample left out of a Scanned/ImageBased document — are still
+    // pages a sample left out of a Scanned document — are still
     // read for the one signal the byte scan alone gives, so a text layer
     // nobody sees is named wherever it is; the font and path signals come
     // from the full analysis and stay with the sampled pages, so such a
