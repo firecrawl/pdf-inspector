@@ -1,6 +1,6 @@
 # pdf-inspector
 
-> **This is VectifyAI's fork of [firecrawl/pdf-inspector](https://github.com/firecrawl/pdf-inspector).** It extracts and analyzes pages in parallel, reuses one load of a document across calls, and can split a document's extraction between processes. What it extracts is the same as upstream's. It is not published to PyPI, crates.io or npm: the packages below are upstream's.
+> **This is VectifyAI's fork of [firecrawl/pdf-inspector](https://github.com/firecrawl/pdf-inspector).** It extracts and analyzes pages in parallel, reuses one load of a document across calls, and can split a document's extraction between processes. What it extracts is the same as upstream's, except that it keeps the digits and punctuation of fonts that name a glyph by its own character (`/1`, not `/one`), as Ghostscript writes the bitmap fonts of old LaTeX PDFs. It is not published to PyPI, crates.io or npm: the packages below are upstream's.
 
 [![Crates.io](https://img.shields.io/crates/v/pdf-inspector.svg)](https://crates.io/crates/pdf-inspector)
 [![npm](https://img.shields.io/npm/v/@firecrawl/pdf-inspector.svg)](https://www.npmjs.com/package/@firecrawl/pdf-inspector)
