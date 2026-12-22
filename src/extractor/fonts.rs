@@ -441,6 +441,8 @@ fn base14_fallback_widths(
     let named = named_encoding(doc, font_dict).and_then(|name| BaseEncoding::from_name(&name));
     if !keeps_encoding(&enc_map, &sequences, &blank_codes, base, named) {
         named_codes.clear();
+    } else if let Some(result) = &encoding {
+        named_codes.retain(|code| !result.own_characters.contains(code));
     }
 
     let mut widths = HashMap::new();
@@ -913,6 +915,7 @@ pub(crate) fn build_font_encodings(
         let mut identity_overrides = HashMap::new();
         let mut base: Option<BaseEncoding> = None;
         let mut named_codes = std::collections::HashSet::new();
+        let mut own_characters: Vec<u8> = Vec::new();
         let mut sequences: HashMap<u8, String> = HashMap::new();
         // A Type3 font's Differences name its glyph procedures: a numbered
         // name there (`g10`) labels a procedure and indexes nothing, so the
@@ -957,6 +960,7 @@ pub(crate) fn build_font_encodings(
                 identity_overrides = stale_identity_cmap_overrides(doc, font_dict, cmaps, &result);
             }
             differences = result.map;
+            own_characters = result.own_characters;
             merge_program_readings(by_index, &mut differences, &mut sequences);
         }
         // Symbol and ZapfDingbats read through their built-in encodings
@@ -984,7 +988,9 @@ pub(crate) fn build_font_encodings(
         // as the single-byte characters they are, which such producers
         // tend to keep meaningful (a glyph named by the character itself,
         // `=` or `;`), where an encoding would read them as nothing. Only
-        // a font some of whose names do read treats the rest as nothing.
+        // a font some of whose names do read treats the rest as nothing,
+        // but for the glyphs named by the character itself.
+        named_codes.retain(|code| !own_characters.contains(code));
         if keeps_encoding(&differences, &sequences, &blank_codes, base, named) {
             encodings.insert(
                 resource_name,
@@ -1866,6 +1872,11 @@ pub(crate) struct EncodingResult {
     pub gid_names: Vec<(u8, String)>,
     /// Every code the `/Differences` array names, mapped or not.
     pub named_codes: std::collections::HashSet<u8>,
+    /// Codes named by the ASCII character they are (`/1` at 0x31), a name
+    /// the glyph list does not know, as Ghostscript names a bitmap font's
+    /// glyphs. Where the font keeps an encoding they read as a code its
+    /// Differences leave alone does, not as nothing.
+    own_characters: Vec<u8>,
     /// Codes whose glyph stands for several characters (see
     /// [`FontEncoding::sequences`]).
     pub sequences: HashMap<u8, String>,
@@ -1936,6 +1947,7 @@ pub(crate) fn parse_encoding_dictionary(
     let mut gid_codes: Vec<u8> = Vec::new();
     let mut gid_names: Vec<(u8, String)> = Vec::new();
     let mut named_codes = std::collections::HashSet::new();
+    let mut own_characters: Vec<u8> = Vec::new();
     let mut sequences: HashMap<u8, String> = HashMap::new();
 
     for item in diff_array {
@@ -1978,6 +1990,7 @@ pub(crate) fn parse_encoding_dictionary(
                 unread_names.remove(&current_code);
                 gid_codes.retain(|code| *code != current_code);
                 gid_names.retain(|(code, _)| *code != current_code);
+                own_characters.retain(|code| *code != current_code);
                 // Numbered names (e.g. "gid00053", "g53", "cid53") say
                 // nothing without the font program's glyph table.
                 let numbered = mapped.is_none() && numbered_glyph_name(&glyph_name).is_some();
@@ -1996,7 +2009,9 @@ pub(crate) fn parse_encoding_dictionary(
                         "  Differences: code=0x{:02X} glyph={:?} (unmapped)",
                         current_code, glyph_name
                     );
-                    if !numbered {
+                    if current_code.is_ascii_graphic() && name == [current_code] {
+                        own_characters.push(current_code);
+                    } else if !numbered {
                         unread_names.insert(current_code, glyph_name);
                     }
                 }
@@ -2028,6 +2043,7 @@ pub(crate) fn parse_encoding_dictionary(
         gid_codes,
         gid_names,
         named_codes,
+        own_characters,
         sequences,
         base,
     })
@@ -4082,8 +4098,9 @@ mod tests {
                 "{ch}"
             );
         }
-        // With a base encoding the font keeps an encoding, the codes the
-        // Differences name read as nothing, and they have no width either.
+        // With a base encoding the font keeps an encoding: a code named by
+        // the character it is still reads as it, and a code named by a name
+        // that does not read reads as nothing and has no width either.
         let mut based = font.clone();
         based.set(
             "Encoding",
@@ -4093,12 +4110,17 @@ mod tests {
                 "Differences" => Object::Array(vec![
                     Object::Integer(0x3D),
                     Object::Name(b"=".to_vec()),
+                    Object::Name(b"f_zzz".to_vec()),
                 ])
             }),
         );
         let widths =
             base14_fallback_widths(&doc, &based, &mut FontStyleCache::new()).expect("widths");
-        assert_eq!(widths.widths.get(&0x3D), None);
+        assert_eq!(
+            widths.widths.get(&0x3D).copied(),
+            crate::extractor::base14::base14_char_width("Times-Roman", '=')
+        );
+        assert_eq!(widths.widths.get(&0x3E), None);
     }
 
     #[test]
@@ -6480,6 +6502,30 @@ mod tests {
             ),
             "coee"
         );
+    }
+
+    #[test]
+    fn a_glyph_named_by_its_own_character_reads_as_it() {
+        // As Ghostscript writes a bitmap font: every glyph named by the
+        // character at its code (`/1`, not `/one`), and a CMap of the
+        // letters alone, whose names the glyph list knows.
+        let own_name = |code: u8| Object::Name(vec![code]);
+        let encoding = |digit: Object| {
+            Object::Dictionary(dictionary! {
+                "Type" => "Encoding",
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => vec![
+                    0x28.into(), own_name(b'('), own_name(b')'),
+                    0x31.into(), digit,
+                    0x65.into(), own_name(b'e'),
+                ],
+            })
+        };
+        let read =
+            |digit| decode_simple_font_string("<65> <0065>", None, Some(encoding(digit)), b"(e1)");
+        assert_eq!(read(own_name(b'1')), "(e1)");
+        // A name that is another code's character says nothing this can read.
+        assert_eq!(read(own_name(b'2')), "(e)");
     }
 
     #[test]
