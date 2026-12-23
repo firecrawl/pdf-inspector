@@ -269,6 +269,112 @@ fn extract_native(
     Ok((out, flagged))
 }
 
+/// One page of [`detect_and_search_pages_mem`]: its search text, and whether
+/// that text can be trusted, by the same rules as the Markdown pages of
+/// [`crate::detect_and_extract_pages_mem`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchPage {
+    /// 0-indexed page number.
+    pub page: u32,
+    /// Empty when `needs_ocr`, as a Markdown page is.
+    pub text: String,
+    /// The text is missing or cannot be trusted: garbled, GID-encoded, drawn as
+    /// outlines, only an invisible layer, or a scan behind a little text.
+    pub needs_ocr: bool,
+    /// Why, as the `OCR_REASON_*` identifiers, the first one first.
+    pub ocr_reasons: Vec<String>,
+}
+
+/// [`crate::detect_pdf_mem`] and every page's search text, from one load of the
+/// document and one analysis of each page: what
+/// [`crate::detect_and_extract_pages_mem`] gives, with search text in place of
+/// Markdown, for indexing without the cost of layout.
+pub fn detect_and_search_pages_mem(
+    buffer: &[u8],
+) -> Result<(crate::PdfProcessResult, Vec<SearchPage>), PdfError> {
+    use rayon::prelude::*;
+    crate::validate_pdf_bytes(buffer)?;
+    let (doc, page_count) = crate::load_document_from_mem_with_password(buffer, None)?;
+    let (detected, analyses) = crate::detect_loaded_keeping_analyses(&doc, page_count)?;
+    let font_cmaps = FontCMaps::from_doc_pages(&doc, None);
+    let ((items, _, _), _, gid_pages, rotations, _) =
+        extractor::extract_for_search(&doc, &font_cmaps, None, true)?;
+    // Judged on the visible text, as the Markdown path (which never reads the
+    // invisible layer) judges it.
+    let quality = if items.iter().any(|t| t.render_mode == Some(3)) {
+        let visible: Vec<TextItem> = items
+            .iter()
+            .filter(|t| t.render_mode != Some(3))
+            .cloned()
+            .collect();
+        crate::text_quality::analyze_text_quality(&visible)
+    } else {
+        crate::text_quality::analyze_text_quality(&items)
+    };
+    let mut by_page: HashMap<u32, Vec<TextItem>> = HashMap::new();
+    for item in items {
+        if matches!(item.item_type, ItemType::Text | ItemType::FormField) {
+            by_page.entry(item.page).or_default().push(item);
+        }
+    }
+    let lopdf_pages: Vec<(u32, lopdf::ObjectId)> = doc.get_pages().into_iter().collect();
+    let work: Vec<(u32, lopdf::ObjectId, Vec<TextItem>)> = lopdf_pages
+        .into_iter()
+        .map(|(n, id)| (n, id, by_page.remove(&n).unwrap_or_default()))
+        .collect();
+    let pages = work
+        .into_par_iter()
+        .map(|(page_1idx, page_id, items)| {
+            let b = visible_page_box(&doc, page_id).unwrap_or(PageBox::LETTER);
+            let (mut w, mut h) = (b.x1 - b.x0, b.y1 - b.y0);
+            if rotations.contains_key(&page_1idx) {
+                std::mem::swap(&mut w, &mut h);
+            }
+            let page = Page {
+                page_number: page_1idx as usize,
+                page_width: w,
+                page_height: h,
+                text_items: convert(items, h),
+            };
+            let text = order::page_text(&page, false).text;
+            let signals = match analyses.get(&page_1idx) {
+                Some(analysis) => crate::detector::ocr_signals_of(analysis),
+                None => crate::detector::page_ocr_signals(&doc, page_id),
+            };
+            let quality_issue = quality.pages_needing_ocr.contains(&page_1idx);
+            let decoding_issue = quality_issue
+                || (!text.is_empty()
+                    && (crate::text_quality::is_cid_garbage(&text)
+                        || crate::text_quality::detect_encoding_issues(&text)));
+            let mut reasons: Vec<String> = Vec::new();
+            for (on, reason) in [
+                (
+                    signals.has_invisible_text_layer,
+                    crate::OCR_REASON_INVISIBLE_TEXT_LAYER,
+                ),
+                (decoding_issue, crate::OCR_REASON_SUSPECTED_GARBLED_TEXT),
+                (signals.template_image_needs_ocr, crate::OCR_REASON_SCANNED),
+                (signals.has_vector_text, crate::OCR_REASON_VECTOR_TEXT),
+            ] {
+                if on {
+                    reasons.push(reason.to_string());
+                }
+            }
+            let needs_ocr = !reasons.is_empty()
+                || text.trim().is_empty()
+                || gid_pages.contains(&page_1idx)
+                || crate::text_quality::is_garbage_text(&text);
+            SearchPage {
+                page: page_1idx - 1,
+                text: if needs_ocr { String::new() } else { text },
+                needs_ocr,
+                ocr_reasons: reasons,
+            }
+        })
+        .collect();
+    Ok((detected, pages))
+}
+
 /// Into [`order`]'s frame. Invisible (Tr 3) text is kept only on a page whose
 /// visible text is scarce beside it: there it is the page's OCR layer.
 fn convert(items: Vec<TextItem>, page_height: f32) -> Vec<Item> {
