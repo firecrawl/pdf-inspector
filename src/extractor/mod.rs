@@ -122,6 +122,7 @@ impl PositionOptions {
             bold_weight_threshold: self.bold_weight_threshold.clamp(100, 900),
             // The position readers report no CMap coverage.
             cmap_coverage: false,
+            lean: false,
         }
     }
 }
@@ -503,6 +504,29 @@ pub(crate) fn extract_positioned_text_from_doc_in_page_box(
     )
 }
 
+/// Positioned text of the selected pages (1-indexed `page_filter`, all when
+/// `None`) in the visible-page-box frame, for the search text path.
+/// `include_invisible` keeps Tr 3 text (an OCR layer under a scan).
+pub(crate) fn extract_for_search(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    page_filter: Option<&HashSet<u32>>,
+    include_invisible: bool,
+) -> Result<DocumentExtraction, PdfError> {
+    extract_positioned_text_impl(
+        doc,
+        font_cmaps,
+        page_filter,
+        TextExtractionOptions {
+            include_invisible,
+            lean: true,
+            ..TextExtractionOptions::default()
+        },
+        None,
+        CoordinateFrame::VisiblePageBox,
+    )
+}
+
 /// Coordinate frame of the geometry a positioned-text extraction returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoordinateFrame {
@@ -700,22 +724,25 @@ fn extract_positioned_text_impl_keeping_skipped(
         use rayon::prelude::*;
         selected
             .par_iter()
-            .map_init(FontStyleCache::new, |style_cache, &(page_num, page_id)| {
-                extract_page_text_items_with_options(
-                    doc,
-                    page_id,
-                    page_num,
-                    font_cmaps,
-                    options,
-                    style_cache,
-                    &mut FormWalkBudget::new(),
-                )
-            })
+            .map_init(
+                || FontStyleCache::lean(options.lean),
+                |style_cache, &(page_num, page_id)| {
+                    extract_page_text_items_with_options(
+                        doc,
+                        page_id,
+                        page_num,
+                        font_cmaps,
+                        options,
+                        style_cache,
+                        &mut FormWalkBudget::new(),
+                    )
+                },
+            )
             .collect()
     };
     #[cfg(target_arch = "wasm32")]
     let page_results: Vec<_> = {
-        let mut style_cache = FontStyleCache::new();
+        let mut style_cache = FontStyleCache::lean(options.lean);
         selected
             .iter()
             .map(|&(page_num, page_id)| {
@@ -856,7 +883,9 @@ fn extract_positioned_text_impl_keeping_skipped(
         if threshold > 0.10 {
             page_thresholds.insert(*page_num, threshold);
         }
-        suppress_table_underlines(&mut items, &rects, &lines, *page_num);
+        if !options.lean {
+            suppress_table_underlines(&mut items, &rects, &lines, *page_num);
+        }
         debug!(
             "page {}: {} text items, {} rects, {} lines{}",
             page_num,
@@ -897,6 +926,9 @@ fn extract_positioned_text_impl_keeping_skipped(
         // Extract hyperlinks from page annotations. A turned page turns its
         // annotation boxes too, so links stay on the text they cover and in
         // the regions that text is assigned to.
+        if options.lean {
+            continue;
+        }
         let mut links = extract_page_links(doc, page_id, *page_num);
         for link in &mut links {
             coords_rotated.rotate_box(&mut link.x, &mut link.y, &mut link.width, &mut link.height);

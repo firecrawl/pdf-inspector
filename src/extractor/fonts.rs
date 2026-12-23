@@ -991,6 +991,29 @@ pub(crate) fn build_font_encodings(
         // a font some of whose names do read treats the rest as nothing,
         // but for the glyphs named by the character itself.
         named_codes.retain(|code| !own_characters.contains(code));
+        // A Type3 font's Differences often label its glyph procedures with
+        // arbitrary names (dvips writes `/AB`, `/AC`, … for PK bitmaps), and a
+        // label can read as a glyph name by chance (`/AE`). One such accident
+        // must not turn every other code into nothing: when few of the names
+        // read, the font is read as if it had no encoding, its codes as the
+        // characters they are (TeX's OT1 ligature codes as their letters).
+        if type3 && labels_read_by_chance(&named_codes, &differences, &sequences) {
+            differences.clear();
+            sequences.clear();
+            for (code, text) in [
+                (0x0B, "ff"),
+                (0x0C, "fi"),
+                (0x0D, "fl"),
+                (0x0E, "ffi"),
+                (0x0F, "ffl"),
+            ] {
+                if named_codes.contains(&code) {
+                    sequences.insert(code, text.to_string());
+                }
+            }
+            named_codes.clear();
+            identity_overrides.clear();
+        }
         if keeps_encoding(&differences, &sequences, &blank_codes, base, named) {
             encodings.insert(
                 resource_name,
@@ -1086,6 +1109,18 @@ fn keeps_encoding(
         || !blank_codes.is_empty()
         || base.is_some()
         || named.is_some()
+}
+
+/// Whether a font's `/Differences` names many codes but reads few of them (at
+/// most one in four, out of at least eight): names that are labels, a few of
+/// which read as glyph names by accident.
+fn labels_read_by_chance(
+    named_codes: &std::collections::HashSet<u8>,
+    differences: &FontEncodingMap,
+    sequences: &HashMap<u8, String>,
+) -> bool {
+    let read = differences.len() + sequences.len();
+    named_codes.len() >= 8 && read > 0 && read * 4 <= named_codes.len()
 }
 
 /// Whether a font's `/Differences` name codes and read none of them: such a
@@ -2159,11 +2194,22 @@ pub(crate) struct FontStyleCache {
     /// `type1_builtin_encoding`), `None` when it cannot be read, so a font
     /// shared across pages is parsed once.
     builtin_encodings_by_font_file: HashMap<ObjectId, Option<BuiltinEncoding>>,
+    /// Take style from the descriptor alone, never parsing the embedded
+    /// program for it (the search path, which reads no style).
+    descriptor_style_only: bool,
 }
 
 impl FontStyleCache {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// A cache for text-only extraction: see `descriptor_style_only`.
+    pub(crate) fn lean(lean: bool) -> Self {
+        Self {
+            descriptor_style_only: lean,
+            ..Self::default()
+        }
     }
 }
 
@@ -2298,7 +2344,7 @@ pub(crate) fn font_style(
     // italic faces. The embedded font file keeps the truth — OS/2
     // fsSelection (via `Face::is_italic`) and the post table's italicAngle —
     // and it alone carries the weight class.
-    if let Some(ff_ref) = font_file_ref(descriptor) {
+    if let Some(ff_ref) = font_file_ref(descriptor).filter(|_| !style_cache.descriptor_style_only) {
         let embedded = *style_cache
             .by_font_file
             .entry(ff_ref)

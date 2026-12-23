@@ -43,6 +43,7 @@ pub mod markdown;
 pub mod math;
 mod overlong_numerals;
 pub mod process_mode;
+pub mod search;
 pub mod structure_tree;
 pub mod tables;
 mod text_quality;

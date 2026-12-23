@@ -374,6 +374,10 @@ pub(crate) struct TextExtractionOptions {
     /// readers, a document-wide pass gathering folio evidence — which then
     /// neither gather the runs nor sum them.
     pub(crate) cmap_coverage: bool,
+    /// Text only, for the search path: skip what serves layout and styling
+    /// alone — embedded font programs read for style, table-underline
+    /// suppression and link annotations.
+    pub(crate) lean: bool,
 }
 
 impl Default for TextExtractionOptions {
@@ -383,6 +387,7 @@ impl Default for TextExtractionOptions {
             bold_from_weight: false,
             bold_weight_threshold: DEFAULT_BOLD_WEIGHT_THRESHOLD,
             cmap_coverage: false,
+            lean: false,
         }
     }
 }

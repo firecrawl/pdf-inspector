@@ -21,7 +21,7 @@ mod models;
 #[cfg(all(feature = "ocr-oar", not(target_arch = "wasm32")))]
 mod oar;
 #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
-mod pipeline;
+pub(crate) mod pipeline;
 #[cfg(all(feature = "vision", not(target_arch = "wasm32")))]
 mod render;
 #[cfg(all(feature = "vision", not(target_arch = "wasm32")))]

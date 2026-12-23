@@ -1,6 +1,88 @@
-# pdf-inspector
+# Farser
 
-> **This is VectifyAI's fork of [firecrawl/pdf-inspector](https://github.com/firecrawl/pdf-inspector).** It extracts and analyzes pages in parallel, reuses one load of a document across calls, and can split a document's extraction between processes. What it extracts is the same as upstream's, except that it keeps the digits and punctuation of fonts that name a glyph by its own character (`/1`, not `/one`), as Ghostscript writes the bitmap fonts of old LaTeX PDFs. It is not published to PyPI, crates.io or npm: the packages below are upstream's.
+**Fast, search-first document parsing in Rust.**
+
+Farser turns PDFs into text for full-text (BM25) search: as many of the page's words as can be read, in an order that keeps phrases together, and as fast as possible. It does not try to rebuild the layout. There are no headings, no Markdown and no reconstructed tables, but every word on the page is kept, including those in tables, figures, headers, footers and footnotes.
+
+It is built on [pdf-inspector](https://github.com/firecrawl/pdf-inspector) (MIT), through VectifyAI's fork of it. The full pdf-inspector library, including its Markdown output, is still here; Farser adds a search path beside it.
+
+## What it does
+
+- **Native text, fast.** Pure Rust on lopdf, with no PDFium or C dependency for born-digital PDFs. Files and pages are read in parallel.
+- **Lines and columns.** Words are linked into lines with their nearest neighbour on the right, and lines are cut at column gutters, so two columns don't interleave and a phrase isn't split.
+- **Selective OCR** (optional `ocr` feature). Only pages whose text is missing or can't be trusted are OCR'd: scans, garbled encodings, outlined (vector) text, and pages that have only an invisible text layer. The page is rendered with PDFium and read with PP-OCRv6; OCR replaces the native text only when it reads more.
+- **Plain output.** One string per page, or JSONL. Word boxes are optional and off by default.
+
+## Benchmark
+
+These are measured on a 10-core Mac against the original pdf-inspector (`pdf2md --raw`) and against [LiteParse](https://github.com/run-llama/liteparse). Recall is word recall on synthetic PDFs and phrase recall on the [olmOCR-bench](https://huggingface.co/datasets/allenai/olmOCR-bench) categories.
+
+| Corpus | pdf-inspector | LiteParse | **Farser** |
+|---|---|---|---|
+| synthetic, born-digital (word recall) | 0.982 | 0.979 | **0.998** |
+| synthetic, scanned (word recall) | no OCR | 0.962 | **0.975** |
+| headers_footers | 0.442 | 0.815 | **0.825** |
+| multi_column | 0.579 | 0.252 | **0.776** |
+| tables | 0.783 | 0.893 | **0.919** |
+| long_tiny_text | n/a | 0.170 | **0.523** |
+| old_scans | n/a | 0.134 | **0.252** |
+
+Speed, in batch over a whole corpus:
+
+| | pdf-inspector | LiteParse | **Farser** |
+|---|---|---|---|
+| born-digital pages | 5–14 ms/page | 5–10 ms/page | **0.3–0.9 ms/page** (about 2.5 ms on one core) |
+| scanned pages (OCR) | n/a | 1.5–3.4 s/page | **1.0–2.0 s/page** |
+
+pdf-inspector's figure is for one process per file, because `pdf2md` reads one file at a time.
+
+OCR currently takes 2–4 GB of memory at peak, against about 300 MB for LiteParse's Tesseract. Images embedded in born-digital pages are not OCR'd yet.
+
+## Usage
+
+### CLI
+
+```bash
+cargo build --release --bin pdf2text                  # native text only
+cargo build --release --features ocr --bin pdf2text   # with selective OCR
+
+pdf2text paper.pdf                    # pages separated by a form feed, on stdout
+pdf2text --format jsonl *.pdf         # one {"file","page","width","height","text"} per line
+pdf2text --boxes doc.pdf              # JSONL with word boxes
+pdf2text -o out/ corpus/*.pdf         # one <stem>.txt per input
+pdf2text --pages 1,3-5 --no-ocr doc.pdf
+```
+
+OCR needs a PDFium library (`PDFIUM_LIB_PATH`) and ONNX Runtime (`ORT_DYLIB_PATH`). The PP-OCR models are downloaded and checked the first time they are used.
+
+### Rust
+
+```rust
+use pdf_inspector::search::{search_text_file, search_text_mem_flagged, SearchOptions};
+
+let pages = search_text_file("paper.pdf", None, &SearchOptions::default())?;
+for page in &pages {
+    println!("page {}: {}", page.page, page.text);
+}
+
+// Native text only, plus the pages the detector would send to OCR:
+// for callers that run OCR themselves.
+let (pages, needs_ocr) = search_text_mem_flagged(&bytes, None, &SearchOptions::default())?;
+```
+
+The crate is still named `pdf-inspector`.
+
+## Changes from pdf-inspector
+
+- `src/search/`: the search path (line and column ordering, selective OCR) and `src/bin/pdf2text.rs`.
+- A lean extraction mode for the search path. It skips what serves only styling and layout: embedded font programs read for bold and italic, table-underline detection, and link annotations. The text it extracts is the same.
+- Type 3 fonts whose glyph names only happen to be readable, as dvips writes them, are no longer read by those names. Before, a whole page's body text could be lost; the TeX OT1 ligatures (ff, fi, fl, ffi, ffl) are now restored. This fix applies to the Markdown path too.
+- OCR runs one document at a time, in a thread pool of its own. This fixes two deadlocks with rayon when many files are read in parallel.
+- `PDF_INSPECTOR_OCR_DETECTION_LIMIT` sets the OCR detection size (320–2560, default 960).
+
+---
+
+*The rest of this README is pdf-inspector's documentation. It still describes the Markdown API in this crate. The packages it links to are upstream's.*
 
 [![Crates.io](https://img.shields.io/crates/v/pdf-inspector.svg)](https://crates.io/crates/pdf-inspector)
 [![npm](https://img.shields.io/npm/v/@firecrawl/pdf-inspector.svg)](https://www.npmjs.com/package/@firecrawl/pdf-inspector)
@@ -25,7 +107,7 @@ Built by [Firecrawl](https://firecrawl.dev) to handle text-based PDFs locally in
 - **Browser WebAssembly** — Run the same Rust parser locally in browsers and Web Workers, with embedded CMaps and no server round trip.
 - **Lightweight by default** — The default Rust and browser builds remain pure extraction. Native Python and Node packages include the OCR integration, but PDFium, ONNX Runtime, and model files remain external and are touched only when a page is routed to OCR.
 
-## Benchmark
+## pdf-inspector benchmark
 
 Evaluated on the [opendataloader-bench](https://github.com/opendataloader-project/opendataloader-bench) corpus (200 PDFs). Only local engines without model-based PDF parsing are shown; OCR was disabled. Scores are 0-1, higher is better.
 

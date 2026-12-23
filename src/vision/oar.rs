@@ -76,7 +76,19 @@ pub enum OarOcrError {
 /// Standard detection input cap. PP-OCR detection resizes each page so its
 /// longest side fits this before inference; it is the PaddleOCR default and
 /// is sufficient for ordinary body text at 150 DPI.
-const DETECTION_LIMIT_STANDARD: u32 = 960;
+const DETECTION_LIMIT_STANDARD_DEFAULT: u32 = 960;
+
+/// The standard detection limit; `PDF_INSPECTOR_OCR_DETECTION_LIMIT` overrides it.
+fn detection_limit_standard() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("PDF_INSPECTOR_OCR_DETECTION_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v: &u32| (320..=DETECTION_LIMIT_ESCALATED).contains(&v))
+            .unwrap_or(DETECTION_LIMIT_STANDARD_DEFAULT)
+    })
+}
 
 /// Escalated detection input cap for dense fine-print pages. Beyond this the
 /// measured recall plateaus while inference cost keeps growing.
@@ -223,7 +235,7 @@ fn build_workers(
 ) -> Result<Vec<OcrWorker>, OarOcrError> {
     let mut workers = Vec::with_capacity(count);
     for _ in 0..count {
-        let detector = build_detector(detection, DETECTION_LIMIT_STANDARD, intra_threads)?;
+        let detector = build_detector(detection, detection_limit_standard(), intra_threads)?;
         let recognizer = TextRecognitionPredictor::builder()
             .dict_path(dictionary)
             .with_ort_config(ocr_session_config(intra_threads))
@@ -309,7 +321,7 @@ impl OarOcrEngine {
         // A page more than twice the standard limit loses over half its
         // resolution before detection even runs; go straight to the escalated
         // detector instead of paying a doomed standard pass.
-        if longest_side > (DETECTION_LIMIT_STANDARD * 2) as f32 {
+        if longest_side > (detection_limit_standard() * 2) as f32 {
             if let Some(escalated) = self.escalated_detector(worker) {
                 log::debug!(
                     "page {}: direct escalated detection (render {longest_side}px)",
@@ -340,7 +352,7 @@ impl OarOcrEngine {
         // their text when detection downscales them to the standard limit.
         // When the standard pass shows many regions of tiny detection-scale
         // height, rerun detection at the escalated limit.
-        let downscale = (DETECTION_LIMIT_STANDARD as f32 / longest_side).min(1.0);
+        let downscale = (detection_limit_standard() as f32 / longest_side).min(1.0);
         let mut heights: Vec<f32> = detections.iter().map(polygon_height).collect();
         let median = median_detection_height(&mut heights, downscale);
         log::trace!(
