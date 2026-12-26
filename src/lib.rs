@@ -264,6 +264,9 @@ pub struct PdfOptions {
     /// Password for decrypting an encrypted PDF. `None` falls back to the
     /// empty password (owner-only encryption).
     pub password: Option<String>,
+    /// Stop as soon as the layout is known to be complex (default: `false`).
+    /// See [`PdfOptions::stop_when_complex`].
+    pub stop_when_complex: bool,
 }
 
 // Manual `Debug` so the password is never leaked through debug logging or a
@@ -276,6 +279,7 @@ impl std::fmt::Debug for PdfOptions {
             .field("markdown", &self.markdown)
             .field("page_filter", &self.page_filter)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("stop_when_complex", &self.stop_when_complex)
             .finish()
     }
 }
@@ -288,6 +292,7 @@ impl Default for PdfOptions {
             markdown: MarkdownOptions::default(),
             page_filter: None,
             password: None,
+            stop_when_complex: false,
         }
     }
 }
@@ -333,6 +338,23 @@ impl PdfOptions {
     /// Set the password used to decrypt an encrypted PDF.
     pub fn password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
+        self
+    }
+
+    /// Stop as soon as one page is found to have a table or columns, for
+    /// callers that discard the Markdown of complex documents.
+    ///
+    /// `layout.is_complex` and `pdf_type` are the same as without this
+    /// option, and a document that is not complex gives the same result in
+    /// full. For a complex document:
+    ///
+    /// - `markdown` is `None`;
+    /// - `layout.pages_with_tables` and `layout.pages_with_columns` cover only
+    ///   the first complex page;
+    /// - `pages_needing_ocr` and `has_encoding_issues` can leave out what is
+    ///   only found by reading the Markdown, as in [`ProcessMode::Analyze`].
+    pub fn stop_when_complex(mut self, stop: bool) -> Self {
+        self.stop_when_complex = stop;
         self
     }
 }
@@ -673,6 +695,7 @@ fn extract_pages_markdown_mem_impl(
         &all_rects,
         &all_lines,
         &chart_regions,
+        false,
     );
 
     // Compute font stats from full document (cross-page consistency).
@@ -4840,9 +4863,14 @@ fn process_document(
                 &rects,
                 &lines,
                 &chart_regions,
+                options.stop_when_complex,
             );
 
-            let md = if options.mode == ProcessMode::Analyze {
+            // A Mixed PDF's Markdown decides below whether it is reclassified
+            // as Scanned, so it is still built and only dropped at the end.
+            let md = if options.mode == ProcessMode::Analyze
+                || (options.stop_when_complex && layout.is_complex && pdf_type != PdfType::Mixed)
+            {
                 None
             } else {
                 Some(markdown::to_markdown_from_items_with_rects_and_lines(
@@ -4969,6 +4997,8 @@ fn process_document(
             "all {} pages have gid-encoded fonts — suppressing markdown output",
             page_count
         );
+        None
+    } else if options.stop_when_complex && layout.is_complex {
         None
     } else {
         markdown
@@ -6727,15 +6757,34 @@ fn compute_layout_complexity(
         rects,
         lines,
         &page_chart_regions,
+        false,
     )
 }
 
+fn owned_page_values<T: Clone>(by_page: &HashMap<u32, Vec<&T>>, page: u32) -> Vec<T> {
+    by_page
+        .get(&page)
+        .map(|values| values.iter().map(|&value| value.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn group_by_page<T>(values: &[T], page_of: impl Fn(&T) -> u32) -> HashMap<u32, Vec<&T>> {
+    let mut by_page: HashMap<u32, Vec<&T>> = HashMap::new();
+    for value in values {
+        by_page.entry(page_of(value)).or_default().push(value);
+    }
+    by_page
+}
+
+/// With `stop_at_first`, returns after the first page with a table or columns,
+/// so the page lists cover only that page. `is_complex` is the same either way.
 fn compute_layout_complexity_with_chart_regions(
     items: &[types::TextItem],
     column_items: &[types::TextItem],
     rects: &[types::PdfRect],
     lines: &[types::PdfLine],
     page_chart_regions: &markdown::PageChartRegions,
+    stop_at_first: bool,
 ) -> LayoutComplexity {
     use markdown::analysis::calculate_font_stats_from_items;
 
@@ -6749,12 +6798,18 @@ fn compute_layout_complexity_with_chart_regions(
 
     // --- Tables: use rect-based → line-based → heuristic detectors per page,
     //     with side-by-side band splitting ---
-    let mut pages_with_tables: Vec<u32> = Vec::new();
-    for &page in &seen_pages {
-        let page_items: Vec<&types::TextItem> = items.iter().filter(|i| i.page == page).collect();
+    let items_by_page = group_by_page(items, |i| i.page);
+    let column_items_by_page = group_by_page(column_items, |i| i.page);
+    let rects_by_page = group_by_page(rects, |r| r.page);
+    let lines_by_page = group_by_page(lines, |l| l.page);
 
+    let mut pages_with_tables: Vec<u32> = Vec::new();
+    let mut pages_with_columns: Vec<u32> = Vec::new();
+    for &page in &seen_pages {
         // Check for side-by-side layout
-        let owned_items: Vec<types::TextItem> = page_items.iter().map(|i| (*i).clone()).collect();
+        let owned_items: Vec<types::TextItem> = owned_page_values(&items_by_page, page);
+        let page_rects: Vec<types::PdfRect> = owned_page_values(&rects_by_page, page);
+        let page_lines: Vec<types::PdfLine> = owned_page_values(&lines_by_page, page);
         let page_content_width = tables::content_width(&owned_items);
         let bands = markdown::split_side_by_side(&owned_items);
         let chart_regions = page_chart_regions
@@ -6782,15 +6837,15 @@ fn compute_layout_complexity_with_chart_regions(
                 .collect();
 
             let band_rects: Vec<types::PdfRect> = if x_lo == f32::MIN {
-                rects.iter().filter(|r| r.page == page).cloned().collect()
+                page_rects.clone()
             } else {
-                markdown::filter_rects_to_band(rects, page, x_lo, x_hi)
+                markdown::filter_rects_to_band(&page_rects, page, x_lo, x_hi)
             };
 
             let band_lines: Vec<types::PdfLine> = if x_lo == f32::MIN {
-                lines.iter().filter(|l| l.page == page).cloned().collect()
+                page_lines.clone()
             } else {
-                markdown::filter_lines_to_band(lines, page, x_lo, x_hi)
+                markdown::filter_lines_to_band(&page_lines, page, x_lo, x_hi)
             };
 
             // TOC pages route through the table detector but render as flat
@@ -6825,25 +6880,20 @@ fn compute_layout_complexity_with_chart_regions(
         if found_table {
             pages_with_tables.push(page);
         }
-    }
 
-    let mut pages_with_columns: Vec<u32> = Vec::new();
-    for &page in &seen_pages {
-        let chart_regions = page_chart_regions
+        let page_column_items: Vec<types::TextItem> = column_items_by_page
             .get(&page)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let page_column_items: Vec<types::TextItem> = column_items
-            .iter()
-            .filter(|item| {
-                item.page == page && !markdown::item_is_in_chart_region(item, chart_regions)
-            })
-            .cloned()
+            .into_iter()
+            .flatten()
+            .filter(|item| !markdown::item_is_in_chart_region(item, chart_regions))
+            .map(|&item| item.clone())
             .collect();
-        let cols =
-            extractor::detect_columns(&page_column_items, page, pages_with_tables.contains(&page));
+        let cols = extractor::detect_columns(&page_column_items, page, found_table);
         if cols.len() >= 2 {
             pages_with_columns.push(page);
+        }
+        if stop_at_first && (found_table || cols.len() >= 2) {
+            break;
         }
     }
 

@@ -7,6 +7,24 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## [Unreleased]
+
+### Added
+
+- `PdfOptions::stop_when_complex` (Rust only; the Node, Python and
+  WebAssembly packages do not expose it) stops at the first page found to
+  have a table or columns and skips the Markdown, for callers that only use
+  the Markdown of simple documents. `layout.is_complex` and `pdf_type` are the
+  same as without it, and a document that is not complex gives the same
+  result in full.
+
+### Changed
+
+- The layout analysis groups text, rectangles and lines by page once
+  instead of scanning the whole document again for every page, so its time
+  no longer grows with the square of the page count. The result is the
+  same.
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.
