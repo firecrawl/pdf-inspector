@@ -109,6 +109,7 @@ let result = process_pdf_with_options(
 
 // Only use the Markdown of simple documents: stop at the first page with a
 // table or columns. `layout.is_complex` is the same as in full processing.
+// The Node, Python and WebAssembly packages do not expose this option.
 let result = process_pdf_with_options(
     "document.pdf",
     PdfOptions::new().stop_when_complex(true),

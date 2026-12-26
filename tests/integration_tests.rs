@@ -11080,11 +11080,11 @@ fn test_stop_when_complex_matches_full_processing() {
     };
     let all = pdf_inspector::PdfOptions::new;
 
-    // (fixture, first page with a table, first page with columns): the
-    // earlier of the two is reported, and only that one.
+    // (fixture, pages with tables, pages with columns): only the first
+    // complex page is reported, with everything found on it.
     for (name, tables, columns) in [
         ("td9264.pdf", vec![1], vec![]),
-        ("thermo-freon12.pdf", vec![2], vec![]),
+        ("thermo-freon12.pdf", vec![2], vec![2]),
         ("firecrawl_docs_tagged.pdf", vec![1], vec![]),
         ("p1244-1996.pdf", vec![], vec![3]),
         ("real-estate-pricing.pdf", vec![], vec![1]),

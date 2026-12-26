@@ -11,9 +11,10 @@ version and date. Earlier releases are described in their
 
 ### Added
 
-- `PdfOptions::stop_when_complex` stops at the first page found to have a
-  table or columns and skips the Markdown, for callers that only use the
-  Markdown of simple documents. `layout.is_complex` and `pdf_type` are the
+- `PdfOptions::stop_when_complex` (Rust only; the Node, Python and
+  WebAssembly packages do not expose it) stops at the first page found to
+  have a table or columns and skips the Markdown, for callers that only use
+  the Markdown of simple documents. `layout.is_complex` and `pdf_type` are the
   same as without it, and a document that is not complex gives the same
   result in full.
 

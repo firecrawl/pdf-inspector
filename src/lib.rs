@@ -349,7 +349,7 @@ impl PdfOptions {
     /// full. For a complex document:
     ///
     /// - `markdown` is `None`;
-    /// - `layout.pages_with_tables` and `layout.pages_with_columns` hold only
+    /// - `layout.pages_with_tables` and `layout.pages_with_columns` cover only
     ///   the first complex page;
     /// - `pages_needing_ocr` and `has_encoding_issues` can leave out what is
     ///   only found by reading the Markdown, as in [`ProcessMode::Analyze`].
@@ -6776,8 +6776,8 @@ fn group_by_page<T>(values: &[T], page_of: impl Fn(&T) -> u32) -> HashMap<u32, V
     by_page
 }
 
-/// With `stop_at_first`, returns at the first page with a table or columns, so
-/// the page lists hold only that page. `is_complex` is the same either way.
+/// With `stop_at_first`, returns after the first page with a table or columns,
+/// so the page lists cover only that page. `is_complex` is the same either way.
 fn compute_layout_complexity_with_chart_regions(
     items: &[types::TextItem],
     column_items: &[types::TextItem],
@@ -6879,9 +6879,6 @@ fn compute_layout_complexity_with_chart_regions(
         }
         if found_table {
             pages_with_tables.push(page);
-            if stop_at_first {
-                break;
-            }
         }
 
         let page_column_items: Vec<types::TextItem> = column_items_by_page
@@ -6894,9 +6891,9 @@ fn compute_layout_complexity_with_chart_regions(
         let cols = extractor::detect_columns(&page_column_items, page, found_table);
         if cols.len() >= 2 {
             pages_with_columns.push(page);
-            if stop_at_first {
-                break;
-            }
+        }
+        if stop_at_first && (found_table || cols.len() >= 2) {
+            break;
         }
     }
 
