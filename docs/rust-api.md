@@ -106,6 +106,16 @@ let result = process_pdf_with_options(
     "document.pdf",
     PdfOptions::new().pages([1, 3, 5]),
 )?;
+
+// Only use the Markdown of simple documents: stop at the first page with a
+// table or columns. `layout.is_complex` is the same as in full processing.
+let result = process_pdf_with_options(
+    "document.pdf",
+    PdfOptions::new().stop_when_complex(true),
+)?;
+if !result.layout.is_complex {
+    println!("{}", result.markdown.unwrap_or_default());
+}
 ```
 
 Process from a byte buffer (no filesystem needed):

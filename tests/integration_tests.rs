@@ -11062,3 +11062,113 @@ fn test_renumbered_subset_whose_program_reads_the_renumbered_codes_is_remapped()
     );
     assert_eq!(read, ["(2)(4)"]);
 }
+
+/// `stop_when_complex` keeps the complex-or-simple answer, whole and limited
+/// to some pages, and changes nothing for a document that is not complex.
+#[test]
+fn test_stop_when_complex_matches_full_processing() {
+    let stopped = |name: &str, options: pdf_inspector::PdfOptions| {
+        let path = format!("tests/fixtures/{name}");
+        let full = pdf_inspector::process_pdf_with_options(&path, options.clone()).unwrap();
+        let stopped =
+            pdf_inspector::process_pdf_with_options(&path, options.stop_when_complex(true))
+                .unwrap();
+        assert_eq!(stopped.layout.is_complex, full.layout.is_complex, "{name}");
+        assert_eq!(stopped.pdf_type, full.pdf_type, "{name}");
+        assert_eq!(stopped.page_count, full.page_count, "{name}");
+        (full, stopped)
+    };
+    let all = pdf_inspector::PdfOptions::new;
+
+    // (fixture, first page with a table, first page with columns): the
+    // earlier of the two is reported, and only that one.
+    for (name, tables, columns) in [
+        ("td9264.pdf", vec![1], vec![]),
+        ("thermo-freon12.pdf", vec![2], vec![]),
+        ("firecrawl_docs_tagged.pdf", vec![1], vec![]),
+        ("p1244-1996.pdf", vec![], vec![3]),
+        ("real-estate-pricing.pdf", vec![], vec![1]),
+    ] {
+        let (full, stopped) = stopped(name, all());
+        assert!(full.layout.is_complex, "{name}");
+        assert!(full.markdown.is_some(), "{name}");
+        assert!(stopped.markdown.is_none(), "{name}");
+        assert_eq!(stopped.layout.pages_with_tables, tables, "{name}");
+        assert_eq!(stopped.layout.pages_with_columns, columns, "{name}");
+    }
+
+    // p1244-1996 has columns from page 3 on, thermo-freon12 tables from
+    // page 2 on; the pages before them are simple.
+    for (name, options) in [
+        ("shannon-entropy-p1-2.pdf", all()),
+        ("author_block_superscripts.pdf", all()),
+        ("bare_name_struct.pdf", all()),
+        ("scan_with_native_header_text.pdf", all()),
+        ("p1244-1996.pdf", all().pages([1, 2])),
+        ("thermo-freon12.pdf", all().pages([1])),
+    ] {
+        let (mut full, mut stopped) = stopped(name, options);
+        assert!(!full.layout.is_complex, "{name}");
+        full.processing_time_ms = 0;
+        stopped.processing_time_ms = 0;
+        assert_eq!(format!("{stopped:?}"), format!("{full:?}"), "{name}");
+    }
+}
+
+/// The Markdown of a Mixed PDF decides whether its text is garbage and the
+/// document is really a scan. A complex layout must not hide that.
+#[test]
+fn test_stop_when_complex_keeps_scanned_reclassification() {
+    use lopdf::{dictionary, Document, Stream};
+
+    let mut doc = Document::with_version("1.5");
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let image = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        },
+        vec![128],
+    ));
+    let pages_id = doc.new_object_id();
+    let mut symbols = String::new();
+    for row in 0..30 {
+        for x in [60, 340] {
+            let y = 720 - 20 * row;
+            symbols.push_str(&format!(
+                "BT /F1 10 Tf {x} {y} Td (@@ %% && a== ~~ ;; ++ !!) Tj ET\n"
+            ));
+        }
+    }
+    let columns = add_page(
+        &mut doc,
+        pages_id,
+        &symbols,
+        LETTER_BOX,
+        None,
+        &[("F1", font)],
+    );
+    let raster = "q 612 0 0 792 0 0 cm /Im0 Do Q";
+    let scan = add_page(&mut doc, pages_id, raster, LETTER_BOX, None, &[]);
+    doc.get_dictionary_mut(scan).unwrap().set(
+        "Resources",
+        dictionary! { "XObject" => dictionary! { "Im0" => image } },
+    );
+    let pdf = finish_document(doc, pages_id, vec![columns, scan]);
+
+    let full = pdf_inspector::process_pdf_mem(&pdf).unwrap();
+    assert!(full.layout.is_complex);
+    assert_eq!(full.pdf_type, pdf_inspector::PdfType::Scanned);
+
+    let stopped = pdf_inspector::process_pdf_mem_with_options(
+        &pdf,
+        pdf_inspector::PdfOptions::new().stop_when_complex(true),
+    )
+    .unwrap();
+    assert!(stopped.layout.is_complex);
+    assert_eq!(stopped.pdf_type, full.pdf_type);
+    assert_eq!(stopped.confidence, full.confidence);
+    assert!(stopped.markdown.is_none());
+}
