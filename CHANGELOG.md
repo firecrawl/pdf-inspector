@@ -14,8 +14,8 @@ version and date. Earlier releases are described in their
 - `PdfOptions::max_text_items` (Rust only; the Node, Python and WebAssembly
   packages do not expose it) fails with `PdfError::TooManyTextItems` when the
   document, or the pages selected from it, hold more text items than the
-  given limit. Other pages read only for page-number context are left out
-  instead. There is no limit by default.
+  given limit. Links and form fields count too. Other pages read only for
+  page-number context are left out instead. There is no limit by default.
 
 ### Fixed
 
