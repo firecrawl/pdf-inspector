@@ -379,6 +379,16 @@ pub(crate) struct TextExtractionOptions {
     pub(crate) max_text_items: Option<usize>,
 }
 
+impl TextExtractionOptions {
+    /// Fail when `count` text items are over `max_text_items`.
+    pub(crate) fn check_text_items(&self, count: usize) -> Result<(), PdfError> {
+        match self.max_text_items {
+            Some(limit) if count > limit => Err(PdfError::TooManyTextItems(limit)),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Default for TextExtractionOptions {
     fn default() -> Self {
         Self {

@@ -5254,6 +5254,7 @@ fn test_max_text_items_drops_context_pages_before_selected_pages() {
         .unwrap();
 
     assert!(markdown.contains("Body page 1"));
+    assert!(markdown.contains("1 Company report footer"), "{markdown}");
     assert!(!markdown.contains("Body page 2"));
 }
 

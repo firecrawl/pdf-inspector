@@ -629,8 +629,8 @@ fn extract_positioned_text_with_folio_context_impl(
         _context_coverage,
     ) = match context {
         Ok(context) => context,
-        Err(error) if max_text_items.is_some() => {
-            debug!("skipping cross-page folio context: {}", error);
+        Err(PdfError::TooManyTextItems(_)) => {
+            debug!("skipping cross-page folio context: over the text item limit");
             Default::default()
         }
         Err(error) => return Err(error),
@@ -864,13 +864,7 @@ fn extract_positioned_text_impl(
             frame_box.translate_page(&mut items, &mut rects, &mut lines, coords_rotated);
         }
         page_boxes.insert(*page_num, frame_box);
-        if let Some(limit) = options.max_text_items {
-            if all_items.len() + items.len() > limit {
-                return Err(PdfError::Parse(format!(
-                    "document has more than {limit} text items"
-                )));
-            }
-        }
+        options.check_text_items(all_items.len() + items.len())?;
         all_items.extend(items);
         all_rects.extend(rects);
         all_lines.extend(lines);
@@ -898,6 +892,7 @@ fn extract_positioned_text_impl(
             // the same turned shift as the page's items.
             frame_box.translate_items(&mut links, coords_rotated);
         }
+        options.check_text_items(all_items.len() + links.len())?;
         all_items.extend(links);
     }
 
@@ -925,6 +920,7 @@ fn extract_positioned_text_impl(
             item
         })
         .collect();
+    options.check_text_items(all_items.len() + form_items.len())?;
     all_items.extend(form_items);
 
     Ok((

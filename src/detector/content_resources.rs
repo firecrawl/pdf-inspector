@@ -225,8 +225,8 @@ pub(super) fn numbers_of<const N: usize>(
 }
 
 /// A coordinate read at full precision: an integer straight into an `f64`
-/// (a large one would lose digits through an `f32`), a real widened from
-/// the single precision the file format gives it.
+/// (a large one would lose digits through an `f32`), a real as `lopdf`
+/// parsed it.
 pub(super) fn coordinate(value: &Object) -> Option<f64> {
     match value {
         Object::Integer(n) => Some(*n as f64),

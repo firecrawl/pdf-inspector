@@ -264,10 +264,12 @@ pub struct PdfOptions {
     /// Password for decrypting an encrypted PDF. `None` falls back to the
     /// empty password (owner-only encryption).
     pub password: Option<String>,
-    /// Most text items to hold in memory at once. A document that goes over
-    /// fails with [`PdfError::Parse`] instead of growing further; with a
-    /// [`page_filter`](Self::page_filter), only the selected pages count
-    /// towards that failure. `None` (the default) sets no limit.
+    /// Most text items, links and form fields included, to gather from the
+    /// document. Going over fails with [`PdfError::TooManyTextItems`]. The
+    /// count is checked after each page, so one page can briefly exceed it.
+    /// With a [`page_filter`](Self::page_filter), only the selected pages can
+    /// cause the failure; other pages read for page-number context are left
+    /// out instead. `None` (the default) sets no limit.
     pub max_text_items: Option<usize>,
 }
 
@@ -4675,7 +4677,9 @@ fn process_document(
         // For Mixed/template PDFs: if normal extraction produces garbage text
         // (mostly non-alphanumeric), retry with invisible (Tr=3) text included.
         // This unlocks OCR text layers behind scanned images.
-        if pdf_type == PdfType::Mixed {
+        if matches!(result, Err(PdfError::TooManyTextItems(_))) {
+            result
+        } else if pdf_type == PdfType::Mixed {
             if let Ok((ref items, _, _)) = result.as_ref().map(|(e, _, _, _, _)| e) {
                 let sample: String = items
                     .iter()
@@ -4712,11 +4716,14 @@ fn process_document(
         }
     };
 
-    // For Mixed PDFs, extraction failure is non-fatal
-    let extracted = if pdf_type == PdfType::Mixed {
-        extracted.ok()
-    } else {
-        Some(extracted?)
+    // For Mixed PDFs, extraction failure is non-fatal, except over the item limit
+    let extracted = match extracted {
+        Err(error)
+            if pdf_type != PdfType::Mixed || matches!(error, PdfError::TooManyTextItems(_)) =>
+        {
+            return Err(error);
+        }
+        extracted => extracted.ok(),
     };
 
     // Parse structure tree for tagged PDFs (reuses the loaded document)
@@ -6884,6 +6891,9 @@ pub enum PdfError {
     InvalidStructure,
     #[error("Not a PDF: {0}")]
     NotAPdf(String),
+    /// The document went over [`PdfOptions::max_text_items`].
+    #[error("document has more than {0} text items")]
+    TooManyTextItems(usize),
 }
 
 impl From<lopdf::Error> for PdfError {
