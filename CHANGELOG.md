@@ -7,6 +7,55 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## [1.27.2] - 2026-12-03
+
+Changes since 1.27.1.
+
+### Fixed
+
+- AcroForm field names and text or choice values are decoded as PDF text
+  strings, so a UTF-16BE value with the `FE FF` byte order mark reads as
+  text instead of its raw bytes with a NUL before every ASCII letter and
+  U+FFFD for the mark and each non-ASCII byte
+  ([#694](https://github.com/firecrawl/pdf-inspector/pull/694)).
+
+## [1.27.1] - 2026-11-24
+
+Changes since 1.27.0.
+
+### Fixed
+
+- `extract_math_latex_in_regions_mem` reads TeX math-italic and symbol
+  fonts (OML, OMS) without a ToUnicode map by their code tables, so a
+  subset whose glyphs decode to their ASCII codes no longer writes `2`
+  for `\in`, `j` for `|` or `!` for `\rightarrow`. The rest of the
+  symbol table is covered (`\{`, `\langle`, `\mathcal` capitals,
+  `\cup`, `\nabla`, ...), and `\mapsto` is read as one symbol
+  ([#682](https://github.com/firecrawl/pdf-inspector/pull/682)).
+- `\phi` and `\varphi`, and `\epsilon` and `\varepsilon`, follow the
+  glyph's Unicode value (ϕ is `\phi`, ϵ is `\epsilon`) in every font,
+  where Computer Modern fonts had them swapped
+  ([#682](https://github.com/firecrawl/pdf-inspector/pull/682)).
+
+## [1.27.0] - 2026-11-20
+
+Changes since 1.26.1.
+
+### Added
+
+- `extract_math_latex_in_regions_mem` (Node: `extractMathLatexInRegions`)
+  reads each region as a formula from the PDF's own text layer and writes
+  one line of LaTeX: sub- and superscripts from glyph baselines and sizes,
+  limits of `\sum`, `\int`, `\lim` and other large operators, accents,
+  font alphabets (`\mathbb`, `\mathcal`, `\mathfrak`, `\mathbf`), and
+  delimiters stacked from TeX extension-font pieces. Each region carries a
+  gate saying whether its text layer was read: a region holding only an
+  invisible text layer (render mode 3 or 7, as OCR layers are written), one where more than a tenth of the glyphs do not
+  decode, or one mostly outside math fonts on a page with next to no math
+  fonts is reported and left empty. Fractions, radicals, matrices and
+  multi-line displays are not rebuilt
+  ([#677](https://github.com/firecrawl/pdf-inspector/pull/677)).
+
 ## [1.26.1] - 2026-11-15
 
 Changes since 1.26.0.
