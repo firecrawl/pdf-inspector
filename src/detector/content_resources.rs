@@ -230,7 +230,7 @@ pub(super) fn numbers_of<const N: usize>(
 pub(super) fn coordinate(value: &Object) -> Option<f64> {
     match value {
         Object::Integer(n) => Some(*n as f64),
-        Object::Real(r) => Some(f64::from(*r)),
+        Object::Real(r) => Some(*r),
         _ => None,
     }
 }

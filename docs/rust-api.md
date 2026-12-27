@@ -106,6 +106,12 @@ let result = process_pdf_with_options(
     "document.pdf",
     PdfOptions::new().pages([1, 3, 5]),
 )?;
+
+// Fail instead of holding more than two million text items in memory
+let result = process_pdf_with_options(
+    "document.pdf",
+    PdfOptions::new().max_text_items(2_000_000),
+)?;
 ```
 
 Process from a byte buffer (no filesystem needed):

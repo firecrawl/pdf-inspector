@@ -248,7 +248,7 @@ pub(crate) fn build_type3_scales(
             };
             match resolved {
                 Object::Integer(i) => *i as f32,
-                Object::Real(r) => *r,
+                Object::Real(r) => *r as f32,
                 _ => 0.0,
             }
         };
@@ -573,7 +573,7 @@ pub(crate) fn parse_simple_font_widths(
         if let Some(arr) = resolve_array(doc, fm) {
             if !arr.is_empty() {
                 match &arr[0] {
-                    Object::Real(r) => r.abs(),
+                    Object::Real(r) => (*r as f32).abs(),
                     Object::Integer(i) => (*i as f32).abs(),
                     _ => 0.001,
                 }
@@ -4618,8 +4618,8 @@ mod tests {
             "Type" => "Font",
             "Subtype" => "Type3",
             "FontMatrix" => vec![
-                Object::Real(matrix_y), Object::Integer(0), Object::Integer(0),
-                Object::Real(matrix_y), Object::Integer(0), Object::Integer(0),
+                Object::Real(matrix_y.into()), Object::Integer(0), Object::Integer(0),
+                Object::Real(matrix_y.into()), Object::Integer(0), Object::Integer(0),
             ],
             "FontBBox" => vec![
                 Object::Integer(0), Object::Integer(bbox_lo),

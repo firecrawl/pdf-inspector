@@ -374,6 +374,9 @@ pub(crate) struct TextExtractionOptions {
     /// readers, a document-wide pass gathering folio evidence — which then
     /// neither gather the runs nor sum them.
     pub(crate) cmap_coverage: bool,
+    /// Fail a document pass that gathers more text items than this — see
+    /// `PdfOptions::max_text_items`.
+    pub(crate) max_text_items: Option<usize>,
 }
 
 impl Default for TextExtractionOptions {
@@ -383,6 +386,7 @@ impl Default for TextExtractionOptions {
             bold_from_weight: false,
             bold_weight_threshold: DEFAULT_BOLD_WEIGHT_THRESHOLD,
             cmap_coverage: false,
+            max_text_items: None,
         }
     }
 }
@@ -1321,7 +1325,7 @@ pub(crate) fn extract_page_text_items_with_options(
                                     continue;
                                 }
                                 Object::Real(n) => {
-                                    let n_val = *n;
+                                    let n_val = *n as f32;
                                     let displacement = -n_val / 1000.0 * current_font_size;
                                     // The offset as the thresholds judge it:
                                     // itself, or on a return from a sign placed
@@ -3514,9 +3518,8 @@ mod tests {
         doc.get_dictionary_mut(page_id)
             .unwrap()
             .set("Parent", Object::Reference(parent));
-        // Direct ancestor resources are not resolved by the current font
-        // reader. An unresolved name must not bypass the Type3 exclusion.
-        assert!(doc.get_page_fonts(page_id).unwrap().is_empty());
+        // A Type3 font reached through direct ancestor resources must not
+        // bypass the Type3 exclusion.
         let font_cmaps = FontCMaps::from_doc(&doc);
         let ((items, _, _), _, _, _) = extract_page_text_items(
             &doc,

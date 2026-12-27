@@ -264,6 +264,11 @@ pub struct PdfOptions {
     /// Password for decrypting an encrypted PDF. `None` falls back to the
     /// empty password (owner-only encryption).
     pub password: Option<String>,
+    /// Most text items to hold in memory at once. A document that goes over
+    /// fails with [`PdfError::Parse`] instead of growing further; with a
+    /// [`page_filter`](Self::page_filter), only the selected pages count
+    /// towards that failure. `None` (the default) sets no limit.
+    pub max_text_items: Option<usize>,
 }
 
 // Manual `Debug` so the password is never leaked through debug logging or a
@@ -276,6 +281,7 @@ impl std::fmt::Debug for PdfOptions {
             .field("markdown", &self.markdown)
             .field("page_filter", &self.page_filter)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("max_text_items", &self.max_text_items)
             .finish()
     }
 }
@@ -288,6 +294,7 @@ impl Default for PdfOptions {
             markdown: MarkdownOptions::default(),
             page_filter: None,
             password: None,
+            max_text_items: None,
         }
     }
 }
@@ -321,6 +328,12 @@ impl PdfOptions {
     /// Set markdown formatting options.
     pub fn markdown(mut self, options: MarkdownOptions) -> Self {
         self.markdown = options;
+        self
+    }
+
+    /// Set the most text items to hold in memory at once.
+    pub fn max_text_items(mut self, limit: usize) -> Self {
+        self.max_text_items = Some(limit);
         self
     }
 
@@ -4656,6 +4669,7 @@ fn process_document(
             &doc,
             &font_cmaps,
             options.page_filter.as_ref(),
+            options.max_text_items,
         );
 
         // For Mixed/template PDFs: if normal extraction produces garbage text
@@ -4679,6 +4693,7 @@ fn process_document(
                         &doc,
                         &font_cmaps,
                         options.page_filter.as_ref(),
+                        options.max_text_items,
                     )
                 } else {
                     result
@@ -4689,6 +4704,7 @@ fn process_document(
                     &doc,
                     &font_cmaps,
                     options.page_filter.as_ref(),
+                    options.max_text_items,
                 )
             }
         } else {
