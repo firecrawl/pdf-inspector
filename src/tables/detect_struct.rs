@@ -8,9 +8,13 @@ use std::collections::{HashMap, HashSet};
 
 use log::debug;
 
-use crate::structure_tree::{StructTable, StructTableRow};
+use crate::structure_tree::{
+    is_sparse_tagged_table, StructTable, StructTableRow, MAX_STRUCT_NODES,
+};
+use crate::text_utils::effective_width;
 use crate::types::TextItem;
 
+use super::sparse_rows::{recover_columns, Extent, TaggedRow};
 use super::Table;
 
 #[derive(Debug, Clone)]
@@ -203,18 +207,18 @@ fn align_struct_rows(
 fn left_align_struct_rows(
     raw_rows: &[Vec<MatchedCell>],
     num_cols: usize,
-    tagged_header_columns: Option<&[f32]>,
+    sparse_columns: &[Option<Vec<usize>>],
 ) -> (Vec<Vec<String>>, Vec<f32>, Vec<usize>) {
     let mut cells: Vec<Vec<String>> = Vec::with_capacity(raw_rows.len());
     let mut row_positions: Vec<f32> = Vec::with_capacity(raw_rows.len());
     let mut all_item_indices: Vec<usize> = Vec::new();
 
-    for row in raw_rows {
-        let mut row_cells = tagged_header_columns
-            .filter(|columns| row.len() < columns.len())
-            .and_then(|columns| restore_missing_tagged_cells(row, columns))
-            .unwrap_or_else(|| row.iter().map(|cell| cell.text.clone()).collect());
-        row_cells.resize(num_cols, String::new());
+    for (row_idx, row) in raw_rows.iter().enumerate() {
+        let columns = sparse_columns.get(row_idx).and_then(Option::as_ref);
+        let mut row_cells = vec![String::new(); num_cols];
+        for (idx, cell) in row.iter().enumerate() {
+            row_cells[columns.map_or(idx, |columns| columns[idx])].clone_from(&cell.text);
+        }
         cells.push(row_cells);
 
         all_item_indices.extend(
@@ -232,48 +236,46 @@ fn left_align_struct_rows(
     (cells, row_positions, all_item_indices)
 }
 
-/// Some tagged PDFs omit empty cell elements. Use a complete tagged header to
-/// recover those gaps when every cell fits a distinct column in row order.
-fn restore_missing_tagged_cells(row: &[MatchedCell], columns: &[f32]) -> Option<Vec<String>> {
-    let mut cells = vec![String::new(); columns.len()];
-    let mut next_column = 0;
+/// Find the columns of the rows that hold fewer cells than the header because
+/// their blank cells have no tag (see [`super::sparse_rows`]). `None` stands
+/// for a row that keeps the order of its tags.
+fn sparse_row_columns(
+    page_rows: &[&StructTableRow],
+    raw_rows: &[Vec<MatchedCell>],
+    items: &[TextItem],
+    num_cols: usize,
+) -> Vec<Option<Vec<usize>>> {
+    // Gaps of a quarter of the text size and up separate words, as in the
+    // script detection; anything closer is one place on the page.
+    const WORD_SPACE: f32 = 0.25;
 
-    for cell in row {
-        // An explicit empty tag claims a slot even when it has no position.
-        // Reserving the earliest free slot leaves room for omitted gaps.
-        if cell.x.is_none() && cell.text.is_empty() && cell.item_indices.is_empty() {
-            if next_column >= columns.len() {
-                return None;
-            }
-            next_column += 1;
-            continue;
-        }
-        let x = cell.x.filter(|x| x.is_finite())?;
-        let right = columns.partition_point(|&anchor| anchor < x);
-        let left = right.saturating_sub(1);
-        let column = if columns
-            .get(right)
-            .is_some_and(|anchor| (x - anchor).abs() < (x - columns[left]).abs())
-        {
-            right
-        } else {
-            left
-        };
-        let anchor = columns[column];
-        let left_gap = column
-            .checked_sub(1)
-            .map_or(f32::INFINITY, |i| anchor - columns[i]);
-        let right_gap = columns
-            .get(column + 1)
-            .map_or(f32::INFINITY, |next| next - anchor);
-        if column < next_column || (x - anchor).abs() * 2.0 >= left_gap.min(right_gap) {
-            return None;
-        }
-        cells[column].clone_from(&cell.text);
-        next_column = column + 1;
-    }
+    let mut text_sizes: Vec<f32> = raw_rows
+        .iter()
+        .flatten()
+        .flat_map(|cell| &cell.item_indices)
+        .map(|&idx| items[idx].font_size)
+        .collect();
+    text_sizes.sort_by(f32::total_cmp);
+    let text_size = text_sizes.get(text_sizes.len() / 2).copied().unwrap_or(0.0);
 
-    Some(cells)
+    let extent = |cell: &MatchedCell| {
+        let edges = cell.item_indices.iter().map(|&idx| {
+            let item = &items[idx];
+            (item.x, item.x + effective_width(item))
+        });
+        let (left, right) = edges.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+        (left.is_finite() && right.is_finite()).then_some(Extent { left, right })
+    };
+    let rows = page_rows
+        .iter()
+        .zip(raw_rows)
+        .map(|(row, cells)| TaggedRow {
+            is_header: row.cells.iter().all(|cell| cell.is_header),
+            columns: row.columns.clone(),
+            cells: cells.iter().map(extent).collect(),
+        })
+        .collect();
+    recover_columns(rows, num_cols, WORD_SPACE * text_size)
 }
 
 fn recover_unclaimed_header_row(table: &mut Table, items: &[TextItem], has_ragged_rows: bool) {
@@ -450,6 +452,10 @@ pub fn detect_tables_from_struct_tree(
     }
 
     let mut tables = Vec::new();
+    // A few wide rows over many short ones would be laid out as far more cells
+    // than the PDF has tags for. The tables of a page may not take up more
+    // cells than a structure tree may have nodes.
+    let mut free_grid_cells = MAX_STRUCT_NODES;
 
     for st in struct_tables {
         // Filter rows to this page
@@ -479,6 +485,20 @@ pub fn detect_tables_from_struct_tree(
         if num_cols < 2 {
             continue;
         }
+        let Some(rest) = page_rows
+            .len()
+            .checked_mul(num_cols)
+            .and_then(|grid_cells| free_grid_cells.checked_sub(grid_cells))
+        else {
+            debug!(
+                "page {}: struct table {}x{} is too large to lay out, skipped",
+                page,
+                page_rows.len(),
+                num_cols
+            );
+            continue;
+        };
+        free_grid_cells = rest;
 
         // Build cell text and geometry for alignment and header recovery.
         let mut raw_rows: Vec<Vec<MatchedCell>> = Vec::new();
@@ -575,25 +595,26 @@ pub fn detect_tables_from_struct_tree(
         });
         let fallback_col_positions =
             legacy_column_positions(&page_rows, &mcid_to_items, items, page, num_cols);
-        let tagged_header_columns = (page_rows[0].cells.iter().all(|cell| cell.is_header)
-            && raw_rows[0].len() == num_cols
-            && raw_rows[0]
-                .iter()
-                .all(|cell| cell.x.is_some_and(f32::is_finite))
-            && fallback_col_positions
-                .windows(2)
-                .all(|pair| pair[0] < pair[1]))
-        .then_some(fallback_col_positions.as_slice());
+        let sparse_columns = if is_sparse_tagged_table(st) && st.rows[0].cells.len() == num_cols {
+            sparse_row_columns(&page_rows, &raw_rows, items, num_cols)
+        } else {
+            Vec::new()
+        };
+        let moved_rows = sparse_columns.iter().flatten().count();
+        if moved_rows > 0 {
+            debug!("page {page}: placed {moved_rows} rows with untagged blanks");
+        }
         let (legacy_cells, legacy_row_positions, mut legacy_item_indices) =
-            left_align_struct_rows(&raw_rows, num_cols, tagged_header_columns);
+            left_align_struct_rows(&raw_rows, num_cols, &sparse_columns);
         legacy_item_indices.sort_unstable();
         legacy_item_indices.dedup();
-        let legacy_table = Table::new(
+        let mut legacy_table = Table::new(
             fallback_col_positions.clone(),
             legacy_row_positions,
             legacy_cells,
             legacy_item_indices,
         );
+        legacy_table.tagged_rows = moved_rows > 0;
 
         let col_positions = infer_column_positions(&raw_rows, &fallback_col_positions, num_cols);
         let (aligned_cells, aligned_row_positions, mut aligned_item_indices) =
@@ -690,6 +711,7 @@ mod tests {
                             mcids: vec![(11, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -702,6 +724,7 @@ mod tests {
                             mcids: vec![(21, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -714,6 +737,7 @@ mod tests {
                             mcids: vec![(31, 1)],
                         },
                     ],
+                    columns: None,
                 },
             ],
         }];
@@ -749,6 +773,7 @@ mod tests {
                             mcids: vec![(11, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -761,6 +786,7 @@ mod tests {
                             mcids: vec![(21, 1)],
                         },
                     ],
+                    columns: None,
                 },
             ],
         }];
@@ -794,6 +820,7 @@ mod tests {
                             mcids: vec![(11, 2)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -806,6 +833,7 @@ mod tests {
                             mcids: vec![(21, 2)],
                         },
                     ],
+                    columns: None,
                 },
             ],
         }];
@@ -859,6 +887,7 @@ mod tests {
                             mcids: vec![(12, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -879,6 +908,7 @@ mod tests {
                             mcids: vec![(23, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -895,6 +925,7 @@ mod tests {
                             mcids: vec![(32, 1)],
                         },
                     ],
+                    columns: None,
                 },
             ],
         }];
@@ -947,6 +978,7 @@ mod tests {
                             mcids: vec![(11, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -963,6 +995,7 @@ mod tests {
                             mcids: vec![(22, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -975,6 +1008,7 @@ mod tests {
                             mcids: vec![(31, 1)],
                         },
                     ],
+                    columns: None,
                 },
             ],
         }];
@@ -1037,6 +1071,7 @@ mod tests {
                             mcids: vec![(12, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -1053,6 +1088,7 @@ mod tests {
                             mcids: vec![(22, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -1069,6 +1105,7 @@ mod tests {
                             mcids: vec![(32, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -1085,6 +1122,7 @@ mod tests {
                             mcids: vec![(42, 1)],
                         },
                     ],
+                    columns: None,
                 },
             ],
         }];
@@ -1120,6 +1158,7 @@ mod tests {
                         is_header: false,
                         mcids: vec![(10, 1)],
                     }],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -1132,12 +1171,14 @@ mod tests {
                             mcids: vec![(21, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![StructTableCell {
                         is_header: false,
                         mcids: vec![(30, 1)],
                     }],
+                    columns: None,
                 },
             ],
         }];
@@ -1192,7 +1233,10 @@ mod tests {
                     mcids: vec![(mcid, 1)],
                 });
             }
-            tagged_rows.push(StructTableRow { cells });
+            tagged_rows.push(StructTableRow {
+                cells,
+                columns: None,
+            });
         }
 
         let mut tables =
@@ -1226,16 +1270,474 @@ mod tests {
         );
     }
 
+    /// The text and left edge of a cell.
+    type PlacedText = (&'static str, f32);
+
+    /// A cell whose text ends at `right`. `make_item` sets 5 points a character.
+    fn ending_at(text: &'static str, right: f32) -> PlacedText {
+        (text, right - text.len() as f32 * 5.0)
+    }
+
+    /// Detect a tagged table whose first row is its header and whose blank
+    /// cells have no tag, as Chrome writes them.
+    fn detect_untagged_blanks(rows: &[Vec<PlacedText>]) -> Table {
+        detect_named_columns(rows, &[])
+    }
+
+    /// Like [`detect_untagged_blanks`], with the header columns that the
+    /// cells of a row name.
+    fn detect_named_columns(rows: &[Vec<PlacedText>], named: &[(usize, &[usize])]) -> Table {
+        let mut items = Vec::new();
+        let mut tagged_rows = Vec::new();
+        for (row, cells) in rows.iter().enumerate() {
+            let mut tagged = Vec::new();
+            for &(text, x) in cells {
+                let mcid = items.len() as i64;
+                let y = 700.0 - row as f32 * 20.0;
+                items.push(make_item(text, x, y, 1, Some(mcid)));
+                tagged.push(StructTableCell {
+                    is_header: row == 0,
+                    mcids: vec![(mcid, 1)],
+                });
+            }
+            let columns = named.iter().find(|(named_row, _)| *named_row == row);
+            tagged_rows.push(StructTableRow {
+                cells: tagged,
+                columns: columns.map(|(_, columns)| columns.to_vec()),
+            });
+        }
+        let tables =
+            detect_tables_from_struct_tree(&items, &[StructTable { rows: tagged_rows }], 1);
+        assert_eq!(tables.len(), 1);
+        tables.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn cells_go_to_the_header_columns_they_name() {
+        let header = vec![
+            ("Date", 50.0),
+            ("Debit", 150.0),
+            ("Credit", 250.0),
+            ("Balance", 350.0),
+        ];
+        let rows = [
+            header,
+            // Between two headers, where positions cannot tell.
+            vec![("10/01", 50.0), ("5.00", 215.0), ("95.00", 350.0)],
+            // Under Debit on the page, but tagged as a credit.
+            vec![("10/02", 50.0), ("7.00", 150.0)],
+            // No date.
+            vec![("9.00", 150.0), ("104.00", 350.0)],
+        ];
+        let named: [(usize, &[usize]); 3] = [(1, &[0, 2, 3]), (2, &[0, 2]), (3, &[1, 3])];
+        let table = detect_named_columns(&rows, &named);
+        assert_eq!(
+            table.cells[1..],
+            [
+                ["10/01", "", "5.00", "95.00"],
+                ["10/02", "", "7.00", ""],
+                ["", "9.00", "", "104.00"],
+            ]
+        );
+        assert!(super::super::table_to_markdown(&table).ends_with("||9.00||104.00|\n"));
+    }
+
+    #[test]
+    fn row_without_named_headers_is_still_placed_by_position() {
+        let mut rows = wide_statement(&[
+            vec![
+                ("10/01", 50.0),
+                ("LOAN PMT", 110.0),
+                ending_at("25.10", 340.0),
+                ending_at("974.90", 540.0),
+            ],
+            vec![
+                ("10/06", 50.0),
+                ("MOBILE DEPOSIT", 110.0),
+                ending_at("6.48", 440.0),
+                ending_at("981.38", 540.0),
+            ],
+        ]);
+        let table = detect_named_columns(&rows, &[(1, &[0, 1, 2, 4])]);
+        assert_eq!(table.cells[1][4], "974.90");
+        assert_eq!(table.cells[2][3..], ["6.48", "981.38"]);
+
+        // Named columns need no positions, so a page that shows only a part
+        // of the header keeps them.
+        rows[0][0].1 = f32::NAN;
+        let table = detect_named_columns(&rows, &[(1, &[0, 1, 2, 4])]);
+        assert_eq!(table.cells[1][4], "974.90");
+        assert_eq!(table.cells[2][4], "");
+    }
+
+    #[test]
+    fn band_that_spills_past_its_header_keeps_its_column() {
+        // Most credits are wider than their column and reach under Fee.
+        let table = detect_untagged_blanks(&[
+            vec![
+                ("Date", 50.0),
+                ("Debit", 100.0),
+                ("Credit", 150.0),
+                ("Fee", 193.0),
+                ("Balance", 300.0),
+            ],
+            vec![("10/01", 50.0), ("935,562.85", 150.0), ("95.00", 300.0)],
+            vec![("10/02", 50.0), ("148,804.33", 150.0), ("96.00", 300.0)],
+            vec![("10/03", 50.0), ("6.00", 150.0), ("97.00", 300.0)],
+            vec![
+                ("10/04", 50.0),
+                ("1.50", 100.0),
+                ("2.25", 193.0),
+                ("98.00", 300.0),
+            ],
+        ]);
+        assert_eq!(table.cells[1], ["10/01", "", "935,562.85", "", "95.00"]);
+        assert_eq!(table.cells[3], ["10/03", "", "6.00", "", "97.00"]);
+        assert_eq!(table.cells[4], ["10/04", "1.50", "", "2.25", "98.00"]);
+    }
+
+    /// Left-aligned headers over right-aligned amounts that end at 340, 440
+    /// and 540, so a short amount starts nearer to the next column's header.
+    fn wide_statement(body: &[Vec<PlacedText>]) -> Vec<Vec<PlacedText>> {
+        let mut rows = vec![vec![
+            ("Date", 50.0),
+            ("Description", 110.0),
+            ("Withdrawals", 250.0),
+            ("Deposits", 350.0),
+            ("Balance", 450.0),
+        ]];
+        rows.extend_from_slice(body);
+        rows
+    }
+
+    #[test]
+    fn right_aligned_amount_is_not_moved_to_the_next_header() {
+        let header = vec![("Date", 50.0), ("Debit", 150.0), ("Credit", 250.0)];
+
+        // One row alone: 220 is nearer to Credit, but nothing says so.
+        let table = detect_untagged_blanks(&[
+            header.clone(),
+            vec![("10/01", 50.0), ending_at("5.00", 240.0)],
+        ]);
+        assert_eq!(table.cells[1], ["10/01", "5.00", ""]);
+
+        // With both columns in use, their right edges tell them apart.
+        let table = detect_untagged_blanks(&[
+            header,
+            vec![("10/01", 50.0), ending_at("5.00", 240.0)],
+            vec![("10/02", 50.0), ending_at("7.00", 340.0)],
+            vec![("10/03", 50.0), ending_at("19.00", 240.0)],
+        ]);
+        assert_eq!(table.cells[1], ["10/01", "5.00", ""]);
+        assert_eq!(table.cells[2], ["10/02", "", "7.00"]);
+        assert_eq!(table.cells[3], ["10/03", "19.00", ""]);
+    }
+
+    #[test]
+    fn statement_without_a_complete_row_keeps_every_column() {
+        let table = detect_untagged_blanks(&wide_statement(&[
+            vec![
+                ("10/01", 50.0),
+                ("LOAN PMT", 110.0),
+                ending_at("25.10", 340.0),
+                ending_at("974.90", 540.0),
+            ],
+            vec![
+                ("10/06", 50.0),
+                ("MOBILE DEPOSIT", 110.0),
+                ending_at("6.48", 440.0),
+                ending_at("981.38", 540.0),
+            ],
+            vec![
+                ("10/07", 50.0),
+                ("NO MOVEMENT", 110.0),
+                ending_at("981.38", 540.0),
+            ],
+        ]));
+        assert_eq!(
+            table.cells[1..],
+            [
+                ["10/01", "LOAN PMT", "25.10", "", "974.90"],
+                ["10/06", "MOBILE DEPOSIT", "", "6.48", "981.38"],
+                ["10/07", "NO MOVEMENT", "", "", "981.38"],
+            ]
+        );
+    }
+
+    #[test]
+    fn column_blank_in_every_row_is_found_from_the_steady_edge() {
+        // Only deposits. Right-aligned amounts end past their own header, so
+        // text between two headers belongs to the one on its left.
+        let table = detect_untagged_blanks(&wide_statement(&[
+            vec![
+                ("10/01", 50.0),
+                ("PAYROLL", 110.0),
+                ending_at("6.48", 440.0),
+                ending_at("6.48", 540.0),
+            ],
+            vec![
+                ("10/02", 50.0),
+                ("PAYROLL", 110.0),
+                ending_at("12.50", 440.0),
+                ending_at("18.98", 540.0),
+            ],
+        ]));
+        assert_eq!(table.cells[1], ["10/01", "PAYROLL", "", "6.48", "6.48"]);
+        assert_eq!(table.cells[2], ["10/02", "PAYROLL", "", "12.50", "18.98"]);
+
+        // Left-aligned text under centred headers (Chrome's defaults) starts
+        // before its own header, so it belongs to the one on its right.
+        let table = detect_untagged_blanks(&[
+            vec![
+                ("Date", 80.0),
+                ("Withdrawals", 170.0),
+                ("Deposits", 300.0),
+                ("Balance", 420.0),
+            ],
+            vec![("10/01", 50.0), ("6.48", 260.0), ("6.48", 380.0)],
+            vec![("10/02", 50.0), ("12.50", 260.0), ("18.98", 380.0)],
+        ]);
+        assert_eq!(table.cells[1], ["10/01", "", "6.48", "6.48"]);
+        assert_eq!(table.cells[2], ["10/02", "", "12.50", "18.98"]);
+    }
+
     #[test]
     fn tagged_row_gap_recovery_declines_ambiguous_positions() {
-        let row = [MatchedCell {
-            text: "100".into(),
-            item_indices: vec![0],
-            x: Some(15.0),
-            y: Some(100.0),
-        }];
+        // Between Debit and Credit, in one row only: either is possible.
+        let header = vec![
+            ("Date", 50.0),
+            ("Debit", 150.0),
+            ("Credit", 250.0),
+            ("Balance", 350.0),
+        ];
+        let table =
+            detect_untagged_blanks(&[header.clone(), vec![("10/01", 50.0), ("5.00", 215.0)]]);
+        assert_eq!(table.cells[1], ["10/01", "5.00", "", ""]);
 
-        assert!(restore_missing_tagged_cells(&row, &[10.0, 20.0, 30.0]).is_none());
+        // A certain cell beside it still reaches its own column.
+        let table = detect_untagged_blanks(&[
+            header,
+            vec![("10/01", 50.0), ("5.00", 215.0), ("95.00", 350.0)],
+        ]);
+        assert_eq!(table.cells[1], ["10/01", "5.00", "", "95.00"]);
+    }
+
+    #[test]
+    fn row_tagged_out_of_order_is_left_alone() {
+        let table = detect_untagged_blanks(&wide_statement(&[
+            vec![
+                ("10/01", 50.0),
+                ("LOAN PMT", 110.0),
+                ending_at("25.10", 340.0),
+                ending_at("974.90", 540.0),
+            ],
+            vec![
+                ("10/06", 50.0),
+                ending_at("981.38", 540.0),
+                ending_at("6.48", 440.0),
+            ],
+        ]));
+        assert_eq!(table.cells[1][4], "974.90");
+        assert_eq!(table.cells[2], ["10/06", "981.38", "6.48", "", ""]);
+    }
+
+    #[test]
+    fn one_odd_row_does_not_spoil_the_columns() {
+        let table = detect_untagged_blanks(&wide_statement(&[
+            vec![
+                ("10/01", 50.0),
+                ("LOAN PMT", 110.0),
+                ending_at("25.10", 340.0),
+                ending_at("974.90", 540.0),
+            ],
+            vec![
+                ("10/06", 50.0),
+                ("MOBILE DEPOSIT", 110.0),
+                ending_at("6.48", 440.0),
+                ending_at("981.38", 540.0),
+            ],
+            // Spills over the blank withdrawal, under two headers.
+            vec![
+                ("10/07", 50.0),
+                ("INTEREST PAID ON THE AVERAGE DAILY BALANCE", 110.0),
+                ending_at("1.00", 440.0),
+                ending_at("982.38", 540.0),
+            ],
+            // Set across two columns, in line with neither.
+            vec![
+                ("Total", 200.0),
+                ending_at("25.10", 340.0),
+                ending_at("7.48", 440.0),
+                ending_at("982.38", 540.0),
+            ],
+        ]));
+        assert_eq!(table.cells[1], ["10/01", "LOAN PMT", "25.10", "", "974.90"]);
+        assert_eq!(
+            table.cells[2],
+            ["10/06", "MOBILE DEPOSIT", "", "6.48", "981.38"]
+        );
+        assert_eq!(
+            table.cells[3],
+            [
+                "10/07",
+                "INTEREST PAID ON THE AVERAGE DAILY BALANCE",
+                "",
+                "1.00",
+                "982.38"
+            ]
+        );
+        assert_eq!(table.cells[4], ["Total", "", "25.10", "7.48", "982.38"]);
+    }
+
+    #[test]
+    fn marked_and_bracketed_amounts_stay_with_their_column() {
+        // A closing bracket or a CR mark can hang past the shared right edge.
+        let table = detect_untagged_blanks(&wide_statement(&[
+            vec![
+                ("10/01", 50.0),
+                ("FEE", 110.0),
+                ending_at("(25.10)", 345.0),
+                ending_at("974.90", 540.0),
+            ],
+            vec![
+                ("10/02", 50.0),
+                ("CARD", 110.0),
+                ending_at("1,300.00", 340.0),
+                ending_at("325.10-", 545.0),
+            ],
+            vec![
+                ("10/03", 50.0),
+                ("REFUND", 110.0),
+                ending_at("40.00CR", 450.0),
+                ending_at("285.10-", 545.0),
+            ],
+        ]));
+        assert_eq!(table.cells[1], ["10/01", "FEE", "(25.10)", "", "974.90"]);
+        assert_eq!(table.cells[2], ["10/02", "CARD", "1,300.00", "", "325.10-"]);
+        assert_eq!(
+            table.cells[3],
+            ["10/03", "REFUND", "", "40.00CR", "285.10-"]
+        );
+    }
+
+    #[test]
+    fn right_to_left_table_is_read_from_its_right_edge() {
+        let table = detect_untagged_blanks(&[
+            vec![("Date", 430.0), ("Debit", 325.0), ("Credit", 220.0)],
+            vec![("10/01", 425.0), ("5.00", 260.0)],
+            vec![("10/02", 425.0), ("7.00", 160.0)],
+        ]);
+        assert_eq!(table.cells[1], ["10/01", "5.00", ""]);
+        assert_eq!(table.cells[2], ["10/02", "", "7.00"]);
+    }
+
+    #[test]
+    fn lone_cell_moves_only_when_it_shares_a_column_edge() {
+        let table = detect_untagged_blanks(&[
+            vec![("Item", 50.0), ("Price", 250.0)],
+            vec![("Service", 50.0), ending_at("25.10", 300.0)],
+            vec![("Delivery", 50.0), ending_at("1,012.50", 300.0)],
+            // A price without its item, then a label that starts and ends
+            // where no price does.
+            vec![ending_at("7.00", 300.0)],
+            vec![("Discounts", 262.0)],
+        ]);
+        assert_eq!(table.cells[3], ["", "7.00"]);
+        assert_eq!(table.cells[4], ["Discounts", ""]);
+    }
+
+    #[test]
+    fn page_without_a_header_is_placed_by_a_complete_row() {
+        let cell = |mcid: i64, page: u32, is_header: bool| StructTableCell {
+            is_header,
+            mcids: vec![(mcid, page)],
+        };
+        let row = |cells: Vec<StructTableCell>| StructTableRow {
+            cells,
+            columns: None,
+        };
+        let rows = vec![
+            row((0..3).map(|mcid| cell(mcid, 1, true)).collect()),
+            row((3..6).map(|mcid| cell(mcid, 2, false)).collect()),
+            row((6..8).map(|mcid| cell(mcid, 2, false)).collect()),
+        ];
+        let texts = [
+            ("10/01", 50.0),
+            ending_at("5.00", 240.0),
+            ending_at("95.00", 340.0),
+            ("10/02", 50.0),
+            ending_at("95.00", 340.0),
+        ];
+        let items: Vec<TextItem> = (3..)
+            .zip(texts)
+            .map(|(mcid, (text, x))| {
+                let y = if mcid < 6 { 700.0 } else { 680.0 };
+                make_item(text, x, y, 2, Some(mcid))
+            })
+            .collect();
+
+        let tables = detect_tables_from_struct_tree(&items, &[StructTable { rows }], 2);
+        assert_eq!(tables[0].cells[0], ["10/01", "5.00", "95.00"]);
+        assert_eq!(tables[0].cells[1], ["10/02", "", "95.00"]);
+    }
+
+    #[test]
+    fn cells_without_usable_positions_are_left_alone() {
+        for x in [f32::NAN, f32::INFINITY] {
+            let table = detect_untagged_blanks(&[
+                vec![("Date", 50.0), ("Debit", 150.0), ("Credit", 250.0)],
+                vec![("10/01", x), ("7.00", x)],
+            ]);
+            assert_eq!(table.cells[1], ["10/01", "7.00", ""]);
+        }
+    }
+
+    #[test]
+    fn row_with_a_blank_first_cell_stays_a_row_of_its_own() {
+        // The second transaction of a day, printed without its date.
+        let table = detect_untagged_blanks(&[
+            vec![("Date", 50.0), ("Description", 110.0), ("Balance", 250.0)],
+            vec![("10/01", 50.0), ("Transfer from savings", 110.0)],
+            vec![("Interest", 110.0), ("15,777.25", 250.0)],
+        ]);
+        assert_eq!(
+            super::super::table_to_markdown(&table),
+            concat!(
+                "|Date|Description|Balance|\n",
+                "|---|---|---|\n",
+                "|10/01|Transfer from savings||\n",
+                "||Interest|15,777.25|\n",
+            )
+        );
+    }
+
+    #[test]
+    fn grid_larger_than_the_tagged_tree_allows_is_skipped() {
+        // 1,000 header cells over 501 one-cell rows are 1,501 tags but would
+        // be laid out as 501,000 cells.
+        let row = |cells: usize, first: usize, is_header| StructTableRow {
+            cells: (first..first + cells)
+                .map(|mcid| StructTableCell {
+                    is_header,
+                    mcids: vec![(mcid as i64, 1)],
+                })
+                .collect(),
+            columns: None,
+        };
+        let mut rows = vec![row(1000, 0, true)];
+        rows.extend((0..500).map(|index| row(1, 1000 + index, false)));
+        let items: Vec<TextItem> = (0..1500)
+            .map(|mcid| make_item("1", mcid as f32, 700.0, 1, Some(mcid)))
+            .collect();
+        let detect = |rows: &[StructTableRow]| {
+            let table = StructTable {
+                rows: rows.to_vec(),
+            };
+            detect_tables_from_struct_tree(&items, &[table], 1).len()
+        };
+
+        assert_eq!(detect(&rows), 0);
+        assert_eq!(detect(&rows[..400]), 1);
     }
 
     #[test]
@@ -1279,6 +1781,7 @@ mod tests {
                             mcids: vec![(14, 1)],
                         },
                     ],
+                    columns: None,
                 },
                 StructTableRow {
                     cells: vec![
@@ -1307,6 +1810,7 @@ mod tests {
                             mcids: vec![(25, 1)],
                         },
                     ],
+                    columns: None,
                 },
             ],
         }];

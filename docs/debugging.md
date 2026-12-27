@@ -59,4 +59,10 @@ Check the Rust integration test if the columns move or nearby cells are joined i
 cargo test --test integration_tests compact_tagged_statement_preserves_empty_cells
 ```
 
-For other PDFs, set `RUST_LOG=pdf_inspector::tables=debug` to see how many cells could be matched to the original text. The parser uses the positions of a complete tagged header to restore missing cells when the match is clear. An explicit blank tag reserves a column while the surrounding values are aligned.
+For other PDFs, set `RUST_LOG=pdf_inspector::tables=debug` to see how many cells could be matched to the original text and how many rows were placed in columns their tags skip. For a row that has fewer cells than the header, the parser uses the first of these that applies:
+
+1. **The header each cell names.** Chrome and other producers tag a cell with the ID of its header cell (`/Headers` in the cell's `/A` attributes, `/ID` on the header cell). The row is placed by these names alone, unless one of its cells has none, or names an unknown or shared ID, or the names are out of order.
+2. **The positions of all the table's cells.** Cells that line up are one column, whether their text is set left, right or centred, and no row has to be complete. A cell moves only to a column that every best match with the header agrees on ([`src/tables/sparse_rows.rs`](../src/tables/sparse_rows.rs)).
+3. **The order of the tags**, for a cell that neither of the two can place.
+
+An explicit blank tag always reserves a column. If a row is still wrong, look for a header row without one tagged `/TH` cell for each column: the parser then keeps the order of the tags.

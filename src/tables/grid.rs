@@ -687,6 +687,7 @@ mod tests {
             cells: vec![vec!["A".into(), "B".into()], vec!["C".into(), "D".into()]],
             item_indices: vec![2, 3],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         recover_header_row(&mut table, &all_items, 9.0);
@@ -706,6 +707,7 @@ mod tests {
             cells: vec![vec!["A".into(), "B".into()]],
             item_indices: vec![0, 1],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         let rows_before = table.rows.len();
@@ -731,6 +733,7 @@ mod tests {
             cells: vec![vec!["A".into(), "B".into()], vec!["C".into(), "D".into()]],
             item_indices: vec![2, 3],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         recover_header_row(&mut table, &all_items, 9.0);
@@ -752,6 +755,7 @@ mod tests {
             cells: vec![vec!["A".into(), "B".into()], vec!["C".into(), "D".into()]],
             item_indices: vec![2, 3],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         let rows_before = table.rows.len();
@@ -773,6 +777,7 @@ mod tests {
             cells: vec![vec!["A".into(), "B".into()]],
             item_indices: vec![1, 2],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         let rows_before = table.rows.len();
@@ -789,6 +794,7 @@ mod tests {
             cells: vec![],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         recover_header_row(&mut table, &all_items, 9.0);

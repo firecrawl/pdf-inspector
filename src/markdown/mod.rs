@@ -2590,6 +2590,7 @@ mod tests {
             cells: vec![],
             item_indices: (0..detection_items.len()).collect(),
             kind: crate::tables::TableKind::Data,
+            tagged_rows: false,
         };
 
         // Footer-only candidate: every item is furniture -> vetoed.

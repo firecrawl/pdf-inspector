@@ -2753,7 +2753,7 @@ pub(crate) fn extract_page_text_items_with_options(
         &replaced_text,
         tagged_cells,
     );
-    let items = super::merge_subscript_items(items);
+    let items = super::merge_subscript_items_in_cells(items, tagged_cells);
     Ok((
         (items, rects, lines),
         has_gid_fonts,

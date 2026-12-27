@@ -637,8 +637,8 @@ fn extract_pages_markdown_mem_impl(
     let _ = (repairs, render_repairs);
     let font_cmaps = FontCMaps::from_doc(&doc);
 
-    // Sparse tables use the tagged header positions to preserve the column of
-    // each cell. Build their index before extraction joins adjacent text runs.
+    // Sparse tables need each cell's own text to place it in its column. Build
+    // their index before extraction joins adjacent text runs.
     let sparse_tagged_tables = structure_tree::StructTree::from_doc(&doc)
         .map(|tree| {
             let mut tables = tree.extract_tables(&doc.get_pages());

@@ -142,7 +142,7 @@ pub(crate) use layout::group_prefiltered_items_into_lines_with_thresholds_and_re
 pub(crate) use layout::is_newspaper_layout;
 pub(crate) use layout::ColumnRegion;
 pub use layout::{group_into_lines, group_into_lines_preserving_all_text};
-pub(crate) use scripts::merge_subscript_items;
+pub(crate) use scripts::merge_subscript_items_in_cells;
 pub(crate) use xobjects::FormWalkBudget;
 
 // ---------------------------------------------------------------------------

@@ -7,6 +7,31 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## Unreleased
+
+### Changed
+
+- Rust struct literals must include the new fields: `tagged_rows` of
+  `Table` (`false` keeps the formatting as it was), `columns` of
+  `StructTableRow`, and `id` and `header` of `StructElement` (`None` for
+  each)
+  ([#679](https://github.com/firecrawl/pdf-inspector/pull/679)).
+
+### Fixed
+
+- A tagged table whose blank cells have no tag, under a complete tagged
+  header, keeps each value in its own column. Such a row was filled in
+  order and padded at its end, so a balance could move under Deposits. A
+  cell now goes to the header cell that its `/Headers` attribute names, as
+  Chrome writes it. A row without usable names is matched to the columns
+  that the positions of all the table's cells show, also when every row has
+  a blank, and a cell whose column stays open keeps its place in the order
+  of the tags. A row placed this way whose first cell is blank stays a row
+  of its own, a small raised number stays in its own tagged cell, and
+  per-page Markdown reads the same tags. A tagged table that would be laid
+  out as more than 500,000 cells is left to the other table detectors
+  ([#679](https://github.com/firecrawl/pdf-inspector/pull/679)).
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.

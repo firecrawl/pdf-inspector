@@ -279,6 +279,11 @@ pub struct StructElement {
     pub actual_text: Option<String>,
     /// Language override (e.g. "en-US").
     pub lang: Option<String>,
+    /// The `/ID` of a header cell (`/TH`), which other cells name it by.
+    pub id: Option<Vec<u8>>,
+    /// The `/ID` of the header cell that a table cell names, when its
+    /// `/Headers` attribute has exactly one.
+    pub header: Option<Vec<u8>>,
     /// Direct marked-content references (leaf content).
     pub content_refs: Vec<MarkedContentRef>,
     /// Child structure elements.
@@ -430,6 +435,9 @@ pub struct StructTableCell {
 #[derive(Debug, Clone)]
 pub struct StructTableRow {
     pub cells: Vec<StructTableCell>,
+    /// The column of each cell, when every cell names its header cell in the
+    /// table's first row. A row with an untagged blank skips that column.
+    pub columns: Option<Vec<usize>>,
 }
 
 /// A complete table extracted from the structure tree.
@@ -483,7 +491,11 @@ fn collect_tables(
     for elem in elements {
         if elem.role == StructRole::Table {
             let mut rows = Vec::new();
-            collect_rows(&elem.children, obj_to_page, &mut rows);
+            let mut cells = Vec::new();
+            collect_rows(&elem.children, obj_to_page, &mut rows, &mut cells);
+            for (row, columns) in rows.iter_mut().zip(named_columns(&cells)) {
+                row.columns = columns;
+            }
             if rows.len() >= 2 && rows.iter().any(|r| !r.cells.is_empty()) {
                 tables.push(StructTable { rows });
             }
@@ -493,29 +505,63 @@ fn collect_tables(
     }
 }
 
+/// The columns that the cells of each row name, `None` for a row with a cell
+/// that does not name one header cell of the first row, or whose cells name
+/// them in another order.
+fn named_columns(rows: &[Vec<&StructElement>]) -> Vec<Option<Vec<usize>>> {
+    // `None` for an ID that two header cells share or that a row header has.
+    let mut columns: HashMap<&[u8], Option<usize>> = HashMap::new();
+    for (row_idx, row) in rows.iter().enumerate() {
+        for (column, cell) in row.iter().enumerate() {
+            if let Some(id) = &cell.id {
+                columns
+                    .entry(id)
+                    .and_modify(|column| *column = None)
+                    .or_insert((row_idx == 0).then_some(column));
+            }
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| *columns.get(cell.header.as_deref()?)?)
+                .collect::<Option<Vec<usize>>>()
+                .filter(|named| named.windows(2).all(|pair| pair[0] < pair[1]))
+        })
+        .collect()
+}
+
 /// Collect rows from Table children, transparently descending through
-/// THead/TBody/TFoot grouping elements.
-fn collect_rows(
-    elements: &[StructElement],
+/// THead/TBody/TFoot grouping elements. `row_cells` gets the elements of each
+/// row's cells.
+fn collect_rows<'a>(
+    elements: &'a [StructElement],
     obj_to_page: &HashMap<ObjectId, u32>,
     rows: &mut Vec<StructTableRow>,
+    row_cells: &mut Vec<Vec<&'a StructElement>>,
 ) {
     for elem in elements {
         match elem.role {
             StructRole::TR => {
                 let mut cells = Vec::new();
+                let mut cell_elements = Vec::new();
                 for child in &elem.children {
                     if child.role == StructRole::TD || child.role == StructRole::TH {
                         let is_header = child.role == StructRole::TH;
                         let mut mcids = Vec::new();
                         collect_mcids_recursive(child, obj_to_page, &mut mcids);
                         cells.push(StructTableCell { is_header, mcids });
+                        cell_elements.push(child);
                     }
                 }
-                rows.push(StructTableRow { cells });
+                rows.push(StructTableRow {
+                    cells,
+                    columns: None,
+                });
+                row_cells.push(cell_elements);
             }
             StructRole::THead | StructRole::TBody | StructRole::TFoot => {
-                collect_rows(&elem.children, obj_to_page, rows);
+                collect_rows(&elem.children, obj_to_page, rows, row_cells);
             }
             _ => {}
         }
@@ -598,7 +644,7 @@ const MAX_DEPTH: usize = 64;
 /// element into its own `/K` (e.g. `/K [n 0 R n 0 R]`) so the tree branches
 /// exponentially (2^depth) before the depth cap is reached, exhausting memory.
 /// This budget bounds total work and allocation regardless of tree shape.
-const MAX_STRUCT_NODES: usize = 500_000;
+pub(crate) const MAX_STRUCT_NODES: usize = 500_000;
 
 /// Cap on the number of `/K` items *examined* during a single parse, regardless
 /// of whether they materialize anything. Bounds CPU for crafted wide `/K` arrays
@@ -817,6 +863,8 @@ fn parse_kid(
                 alt_text: None,
                 actual_text: None,
                 lang: None,
+                id: None,
+                header: None,
                 content_refs: vec![MarkedContentRef {
                     mcid: *mcid,
                     page_id: inherited_page,
@@ -867,6 +915,8 @@ fn parse_struct_element_dict(
                 alt_text: None,
                 actual_text: None,
                 lang: None,
+                id: None,
+                header: None,
                 content_refs: vec![MarkedContentRef {
                     mcid: *mcid,
                     page_id,
@@ -910,6 +960,14 @@ fn parse_struct_element_dict(
     let alt_text = get_text_string(dict, b"Alt");
     let actual_text = get_text_string(dict, b"ActualText");
     let lang = get_text_string(dict, b"Lang");
+    let id = match role {
+        StructRole::TH => dict.get(b"ID").ok().and_then(|id| get_element_id(doc, id)),
+        _ => None,
+    };
+    let header = match role {
+        StructRole::TH | StructRole::TD => get_named_header(doc, dict, walk),
+        _ => None,
+    };
 
     // Parse children from /K
     let mut content_refs = Vec::new();
@@ -1029,6 +1087,8 @@ fn parse_struct_element_dict(
         alt_text,
         actual_text,
         lang,
+        id,
+        header,
         content_refs,
         children,
     });
@@ -1104,6 +1164,48 @@ fn get_text_string(dict: &lopdf::Dictionary, key: &[u8]) -> Option<String> {
         Object::String(bytes, _) => Some(crate::text_utils::decode_text_string(bytes)),
         _ => None,
     }
+}
+
+/// The longest element ID that is read. IDs are short names; a longer string
+/// would be copied for every cell that points to it.
+const MAX_ELEMENT_ID_BYTES: usize = 256;
+
+fn get_element_id(doc: &Document, obj: &Object) -> Option<Vec<u8>> {
+    let id = resolve_obj(doc, obj).as_str().ok()?;
+    (id.len() <= MAX_ELEMENT_ID_BYTES).then(|| id.to_vec())
+}
+
+/// The ID of the one header cell that a table cell names in the `/Headers` of
+/// its table attributes. `/A` is a dictionary or an array of them, which can
+/// also hold revision numbers.
+fn get_named_header(
+    doc: &Document,
+    cell: &lopdf::Dictionary,
+    walk: &mut StructWalk,
+) -> Option<Vec<u8>> {
+    let attributes = resolve_obj(doc, cell.get(b"A").ok()?);
+    let attributes = match attributes {
+        Object::Array(list) => list.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    for attribute in attributes {
+        if !walk.spend_work() {
+            break;
+        }
+        let Some(attribute) = resolve_dict(doc, attribute) else {
+            continue;
+        };
+        let entry = |key: &[u8]| attribute.get(key).ok().map(|value| resolve_obj(doc, value));
+        let is_table =
+            entry(b"O").is_some_and(|owner| owner.as_name().is_ok_and(|o| o == b"Table"));
+        if let Some(headers) = entry(b"Headers").filter(|_| is_table) {
+            return match headers.as_array().ok()?.as_slice() {
+                [id] => get_element_id(doc, id),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 /// Resolve an Object reference, returning the target object.
@@ -1436,6 +1538,8 @@ mod tests {
                 alt_text: None,
                 actual_text: None,
                 lang: None,
+                id: None,
+                header: None,
                 content_refs: Vec::new(),
                 children: vec![
                     StructElement {
@@ -1443,6 +1547,8 @@ mod tests {
                         alt_text: None,
                         actual_text: None,
                         lang: None,
+                        id: None,
+                        header: None,
                         content_refs: vec![MarkedContentRef {
                             mcid: 0,
                             page_id: Some((1, 0)),
@@ -1454,6 +1560,8 @@ mod tests {
                         alt_text: None,
                         actual_text: None,
                         lang: None,
+                        id: None,
+                        header: None,
                         content_refs: vec![MarkedContentRef {
                             mcid: 1,
                             page_id: Some((1, 0)),
@@ -1482,6 +1590,8 @@ mod tests {
                 alt_text: None,
                 actual_text: None,
                 lang: None,
+                id: None,
+                header: None,
                 content_refs: Vec::new(),
                 children: vec![
                     StructElement {
@@ -1489,6 +1599,8 @@ mod tests {
                         alt_text: None,
                         actual_text: None,
                         lang: None,
+                        id: None,
+                        header: None,
                         content_refs: vec![
                             MarkedContentRef {
                                 mcid: 0,
@@ -1506,6 +1618,8 @@ mod tests {
                         alt_text: None,
                         actual_text: None,
                         lang: None,
+                        id: None,
+                        header: None,
                         content_refs: vec![MarkedContentRef {
                             mcid: 2,
                             page_id: Some((1, 0)),
@@ -1533,6 +1647,8 @@ mod tests {
                 alt_text: None,
                 actual_text: None,
                 lang: None,
+                id: None,
+                header: None,
                 content_refs: Vec::new(),
                 children: vec![
                     StructElement {
@@ -1540,6 +1656,8 @@ mod tests {
                         alt_text: None,
                         actual_text: None,
                         lang: None,
+                        id: None,
+                        header: None,
                         content_refs: vec![MarkedContentRef {
                             mcid: 0,
                             page_id: Some(page_id),
@@ -1551,6 +1669,8 @@ mod tests {
                         alt_text: None,
                         actual_text: None,
                         lang: None,
+                        id: None,
+                        header: None,
                         content_refs: vec![MarkedContentRef {
                             mcid: 1,
                             page_id: Some(page_id),
@@ -1677,6 +1797,127 @@ mod tests {
         });
         doc.trailer.set("Root", Object::Reference(catalog_id));
         doc
+    }
+
+    /// The columns that each body row of a tagged table names. Its header
+    /// cells have the given IDs, and each body cell the given `/A`.
+    fn named_columns(
+        mut doc: Document,
+        header_ids: &[&str],
+        body: Vec<Vec<Object>>,
+    ) -> Vec<Option<Vec<usize>>> {
+        let header = header_ids
+            .iter()
+            .map(|id| dictionary! { "S" => "TH", "ID" => Object::string_literal(*id) }.into())
+            .collect::<Vec<Object>>();
+        let mut rows: Vec<Object> = vec![dictionary! { "S" => "TR", "K" => header }.into()];
+        for cells in body {
+            let cells: Vec<Object> = cells
+                .into_iter()
+                .map(|attributes| dictionary! { "S" => "TD", "A" => attributes }.into())
+                .collect();
+            rows.push(dictionary! { "S" => "TR", "K" => cells }.into());
+        }
+        let table = doc.add_object(dictionary! { "S" => "Table", "K" => rows });
+        let doc = finalize_tagged_doc(doc, table);
+        let tables = StructTree::from_doc(&doc)
+            .expect("tree should parse")
+            .extract_tables(&std::collections::BTreeMap::new());
+        let rows = tables[0].rows.iter().skip(1);
+        rows.map(|row| row.columns.clone()).collect()
+    }
+
+    fn names_header(id: &str) -> lopdf::Dictionary {
+        dictionary! { "O" => "Table", "Headers" => vec![Object::string_literal(id)] }
+    }
+
+    #[test]
+    fn cell_names_its_column_in_every_form_of_attributes() {
+        let row_span = || Object::from(dictionary! { "O" => "Table", "RowSpan" => 1 });
+        let mut doc = Document::new();
+        let headers = doc.add_object(vec![Object::string_literal("c")]);
+        let single = doc.add_object(dictionary! { "O" => "Table", "Headers" => headers });
+        let list = doc.add_object(vec![row_span(), single.into()]);
+        let forms: Vec<Object> = vec![
+            names_header("c").into(),
+            // Chrome writes one dictionary for each attribute.
+            vec![names_header("c").into(), row_span()].into(),
+            // Revision numbers may follow the dictionaries.
+            vec![row_span(), 0.into(), names_header("c").into(), 2.into()].into(),
+            single.into(),
+            list.into(),
+        ];
+        let rows = forms.into_iter().map(|form| vec![form]).collect();
+
+        assert_eq!(
+            named_columns(doc, &["a", "b", "c"], rows),
+            vec![Some(vec![2]); 5]
+        );
+    }
+
+    #[test]
+    fn row_names_the_columns_around_its_blank_cells() {
+        let row = |ids: &[&str]| ids.iter().map(|id| names_header(id).into()).collect();
+        assert_eq!(
+            named_columns(
+                Document::new(),
+                &["a", "b", "c", "d"],
+                vec![row(&["a", "b", "d"]), row(&["b", "d"])],
+            ),
+            [Some(vec![0, 1, 3]), Some(vec![1, 3])]
+        );
+    }
+
+    #[test]
+    fn row_with_unusable_header_names_has_no_columns() {
+        let row = |ids: &[&str]| -> Vec<Object> {
+            ids.iter().map(|id| names_header(id).into()).collect()
+        };
+        let several = vec![Object::string_literal("a"), Object::string_literal("c")];
+        let other_owner =
+            dictionary! { "O" => "Layout", "Headers" => vec![Object::string_literal("a")] };
+        let body = vec![
+            row(&["a", "missing"]),
+            row(&["c", "a"]),
+            row(&["a", "a"]),
+            // "twice" is the ID of two header cells.
+            row(&["a", "twice"]),
+            vec![names_header("a").into(), Object::Null],
+            vec![dictionary! { "O" => "Table", "Headers" => several }.into()],
+            vec![dictionary! { "O" => "Table", "Headers" => "a" }.into()],
+            vec![other_owner.into()],
+            vec![vec![Object::Integer(7), Object::Null].into()],
+        ];
+        let count = body.len();
+
+        assert_eq!(
+            named_columns(Document::new(), &["a", "twice", "c", "twice"], body),
+            vec![None; count]
+        );
+    }
+
+    #[test]
+    fn row_header_is_not_a_column() {
+        let cell = |role: &str, id: &str, header: &str| -> Object {
+            dictionary! {
+                "S" => role, "ID" => Object::string_literal(id), "A" => names_header(header),
+            }
+            .into()
+        };
+        let rows: Vec<Object> = [
+            vec![cell("TH", "a", ""), cell("TH", "b", "")],
+            vec![cell("TH", "row", "a"), cell("TD", "", "row")],
+        ]
+        .into_iter()
+        .map(|cells| dictionary! { "S" => "TR", "K" => cells }.into())
+        .collect();
+        let mut doc = Document::new();
+        let table = doc.add_object(dictionary! { "S" => "Table", "K" => rows });
+        let doc = finalize_tagged_doc(doc, table);
+        let tables = StructTree::from_doc(&doc)
+            .expect("tree should parse")
+            .extract_tables(&std::collections::BTreeMap::new());
+        assert_eq!(tables[0].rows[1].columns, None);
     }
 
     #[test]
