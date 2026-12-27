@@ -4395,21 +4395,57 @@ fn finish_loaded_document(
 /// them all. Some tagged PDFs pack their structure tree into object
 /// streams that inflate to hundreds of MB each from a ~20MB file; lopdf
 /// materializes every object stream eagerly at load, so without a bound one
-/// such document exhausts memory before any of our code runs. lopdf skips an
-/// object stream that would exceed the bound (its objects resolve as
+/// such document exhausts memory before any of our code runs. An object
+/// stream that would exceed the bound is skipped (its objects resolve as
 /// not-found), which the zero-page check in `load_document_from_mem_with_password`
 /// turns into a load error instead of a silently wrong answer.
 pub(crate) const MAX_STREAM_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 
-fn bounded_load_options() -> lopdf::LoadOptions {
-    lopdf::LoadOptions {
-        max_decompressed_size: Some(MAX_STREAM_DECOMPRESSED_BYTES),
-        ..Default::default()
+fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
+    let load = |filter| {
+        Document::load_mem_with_options(
+            buf,
+            lopdf::LoadOptions {
+                password: password.map(str::to_string),
+                filter,
+                max_decompressed_size: Some(MAX_STREAM_DECOMPRESSED_BYTES),
+                ..Default::default()
+            },
+        )
+    };
+    match load(None) {
+        Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
+            load(Some(skip_oversized_object_stream))
+        }
+        result => result,
     }
 }
 
+/// Load filter that leaves out an object stream over the decompression bound.
+fn skip_oversized_object_stream(
+    id: lopdf::ObjectId,
+    object: &mut lopdf::Object,
+) -> Option<(lopdf::ObjectId, lopdf::Object)> {
+    let lopdf::Object::Stream(stream) = object else {
+        return Some((id, object.clone()));
+    };
+    if stream.dict.has_type(b"ObjStm")
+        && matches!(
+            stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES),
+            Err(lopdf::Error::Decompress(
+                lopdf::DecompressError::MemoryLimitExceeded { .. }
+            ))
+        )
+    {
+        return None;
+    }
+    // Streams are never members of an object stream, and for any other object
+    // lopdf only checks that something is returned.
+    Some((id, lopdf::Object::Null))
+}
+
 fn load_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
-    match Document::load_mem_with_options(buf, bounded_load_options()) {
+    match load_bounded(buf, None) {
         // Some encrypted PDFs load structurally but leave their streams
         // encrypted (`is_encrypted()` stays true); reading them yields garbage
         // until we re-load with a password. Others fail load_mem outright with
@@ -4426,15 +4462,9 @@ fn load_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, l
 /// non-empty password was supplied but rejected.
 fn decrypt_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
     let pw = password.unwrap_or("");
-    let with_password = |pw: &str| lopdf::LoadOptions {
-        password: Some(pw.to_string()),
-        ..bounded_load_options()
-    };
-    match Document::load_mem_with_options(buf, with_password(pw)) {
+    match load_bounded(buf, Some(pw)) {
         Ok(doc) => Ok(doc),
-        Err(inner) if !pw.is_empty() => {
-            Document::load_mem_with_options(buf, with_password("")).map_err(|_| inner)
-        }
+        Err(inner) if !pw.is_empty() => load_bounded(buf, Some("")).map_err(|_| inner),
         Err(inner) => Err(inner),
     }
 }

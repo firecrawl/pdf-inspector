@@ -284,6 +284,37 @@ fn make_minimal_text_pdf() -> Vec<u8> {
     )
 }
 
+/// [`make_minimal_text_pdf`] with an object stream of 9 MiB appended in an
+/// incremental update. The page does not need it.
+fn make_pdf_with_oversized_object_stream() -> Vec<u8> {
+    let mut pdf = make_minimal_text_pdf();
+    let text = String::from_utf8_lossy(&pdf).into_owned();
+    let previous_xref = text
+        .rsplit("startxref")
+        .next()
+        .and_then(|tail| tail.split_whitespace().next())
+        .unwrap()
+        .to_string();
+
+    let object_offset = pdf.len();
+    let member = " ".repeat(9 * 1024 * 1024);
+    pdf.extend_from_slice(
+        format!(
+            "99 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length {} >>\nstream\n98 0 {member}\nendstream\nendobj\n",
+            member.len() + 5
+        )
+        .as_bytes(),
+    );
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "xref\n99 1\n{object_offset:010} 00000 n \ntrailer\n<< /Size 100 /Root 1 0 R /Prev {previous_xref} >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
 fn make_digit_run_repro_pdf() -> Vec<u8> {
     let content = r#"BT
 /F1 12 Tf
@@ -5225,6 +5256,16 @@ fn test_process_pdf_page_filter_uses_document_wide_folio_context() {
     assert!(!markdown.contains("1 Company report footer"), "{markdown}");
     assert!(markdown.contains("Body page 1"));
     assert!(!markdown.contains("Body page 2"));
+}
+
+#[test]
+fn test_oversized_object_stream_is_skipped_instead_of_failing_the_load() {
+    let markdown =
+        process_pdf_mem_with_options(&make_pdf_with_oversized_object_stream(), PdfOptions::new())
+            .unwrap()
+            .markdown
+            .unwrap();
+    assert!(markdown.contains("Hello World"), "{markdown}");
 }
 
 #[test]
