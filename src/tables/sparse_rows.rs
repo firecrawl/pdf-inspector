@@ -20,6 +20,10 @@
 //!    text never starts after it. So the edge that stays steady down a band
 //!    tells which header the band belongs to when it stands between two.
 //!
+//! This needs a row on the page with text in every column, normally the header.
+//! On a later page that has none, the cells that name their columns stand in for
+//! it; without those either, the rows keep the order of their tags.
+//!
 //! [`match_bands`] gives the bands to the columns so that as many cells as
 //! possible have a place, and keeps only what every best match agrees on. A
 //! cell without such evidence stays where the order of the tags puts it.
@@ -53,6 +57,33 @@ pub(super) struct TaggedRow {
 impl TaggedRow {
     fn middles(&self) -> Vec<f32> {
         self.cells.iter().flatten().map(|c| c.middle()).collect()
+    }
+}
+
+/// Where the columns are known to be.
+struct Anchor {
+    /// `None` for a column that nothing on the page shows.
+    columns: Vec<Option<Extent>>,
+    /// Whether these are the cells of one row, normally the header.
+    is_row: bool,
+}
+
+impl Anchor {
+    /// The space that the cells naming each column take up together.
+    fn from_named_cells(rows: &[TaggedRow], width: usize) -> Self {
+        let mut columns: Vec<Option<Extent>> = vec![None; width];
+        for row in rows {
+            let named = row.columns.iter().flatten().zip(&row.cells);
+            for (&column, cell) in named.filter_map(|(c, cell)| Some((c, (*cell)?))) {
+                let reach = columns[column].get_or_insert(cell);
+                reach.left = reach.left.min(cell.left);
+                reach.right = reach.right.max(cell.right);
+            }
+        }
+        Self {
+            columns,
+            is_row: false,
+        }
     }
 }
 
@@ -98,12 +129,15 @@ pub(super) fn recover_columns(
         return named;
     }
     // A row with text in every column, normally the header, anchors the rest.
+    // On a page without one, the cells that name their columns do.
     let is_complete = |row: &TaggedRow| row.cells.len() == width && row.middles().len() == width;
-    let Some(anchor) = rows.iter().position(is_complete) else {
+    let shows_direction = |row: &TaggedRow| row.columns.is_some() && row.middles().len() > 1;
+    let complete = rows.iter().position(is_complete);
+    let Some(guide) = complete.or_else(|| rows.iter().position(shows_direction)) else {
         return named;
     };
-    let middles = rows[anchor].middles();
-    if middles[0] > middles[width - 1] {
+    let middles = rows[guide].middles();
+    if middles[0] > middles[middles.len() - 1] {
         // Right-to-left columns: measure from the other side of the page.
         for cell in rows.iter_mut().flat_map(|row| &mut row.cells).flatten() {
             (cell.left, cell.right) = (-cell.right, -cell.left);
@@ -115,14 +149,16 @@ pub(super) fn recover_columns(
             row.cells.fill(None);
         }
     }
-    let Some(anchor) = rows[anchor]
-        .cells
-        .iter()
-        .copied()
-        .collect::<Option<Vec<_>>>()
-    else {
-        return named;
+    let anchor = match complete {
+        Some(row) => Anchor {
+            columns: rows[row].cells.clone(),
+            is_row: true,
+        },
+        None => Anchor::from_named_cells(&rows, width),
     };
+    if anchor.columns.iter().all(Option::is_none) {
+        return named;
+    }
 
     let bands = match_bands(find_bands(&rows, &anchor, word_space), width);
     rows.iter()
@@ -135,8 +171,8 @@ pub(super) fn recover_columns(
 }
 
 /// Group the body cells that line up, from left to right.
-fn find_bands(rows: &[TaggedRow], anchor: &[Extent], word_space: f32) -> Vec<Band> {
-    let width = anchor.len();
+fn find_bands(rows: &[TaggedRow], anchor: &Anchor, word_space: f32) -> Vec<Band> {
+    let width = anchor.columns.len();
     let mut neighbours: Vec<(f32, f32)> = Vec::new();
     // Each cell with the first and last column its place in the row allows.
     let mut cells: Vec<(Extent, usize, usize)> = Vec::new();
@@ -190,7 +226,7 @@ fn find_bands(rows: &[TaggedRow], anchor: &[Extent], word_space: f32) -> Vec<Ban
     bands
 }
 
-fn describe_band(cells: &[(Extent, usize, usize)], anchor: &[Extent], word_space: f32) -> Band {
+fn describe_band(cells: &[(Extent, usize, usize)], anchor: &Anchor, word_space: f32) -> Band {
     let sorted = |edge: fn(Extent) -> f32| {
         let mut edges: Vec<f32> = cells.iter().map(|&(cell, ..)| edge(cell)).collect();
         edges.sort_by(f32::total_cmp);
@@ -208,15 +244,17 @@ fn describe_band(cells: &[(Extent, usize, usize)], anchor: &[Extent], word_space
 
     // The anchor cell the band overlaps, or the two that it stands between or
     // that most of its cells reach.
-    let mut first = anchor
+    let columns = &anchor.columns;
+    let mut first = columns
         .iter()
-        .rposition(|column| column.left + word_space < typical.right)
+        .rposition(|column| column.is_some_and(|c| c.left + word_space < typical.right))
         .unwrap_or(0);
-    let mut last = anchor
+    let mut last = columns
         .iter()
-        .position(|column| column.right - word_space > typical.left)
-        .unwrap_or(anchor.len() - 1);
-    if last <= first + 1 {
+        .position(|column| column.is_some_and(|c| c.right - word_space > typical.left))
+        .unwrap_or(columns.len() - 1);
+    // Only a header shows on which side of it the text of its column can end.
+    if anchor.is_row && last <= first + 1 {
         if steady_left && !steady_right {
             first = last;
         } else if steady_right && !steady_left {

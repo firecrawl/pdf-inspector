@@ -31,12 +31,18 @@ fn legacy_column_positions(
     items: &[TextItem],
     page: u32,
     num_cols: usize,
+    sparse_columns: &[Option<Vec<usize>>],
 ) -> Vec<f32> {
     let mut col_positions: Vec<f32> = vec![0.0; num_cols];
     for (col, col_pos) in col_positions.iter_mut().enumerate() {
-        for row in page_rows {
-            if col < row.cells.len() {
-                if let Some(x) = row.cells[col]
+        for (row_idx, row) in page_rows.iter().enumerate() {
+            let placed = sparse_columns.get(row_idx).and_then(Option::as_ref);
+            let cell = match placed {
+                Some(columns) => columns.iter().position(|&column| column == col),
+                None => Some(col),
+            };
+            if let Some(cell) = cell.and_then(|cell| row.cells.get(cell)) {
+                if let Some(x) = cell
                     .mcids
                     .iter()
                     .filter(|(_, p)| *p == page)
@@ -480,8 +486,16 @@ pub fn detect_tables_from_struct_tree(
             continue;
         }
 
-        // Determine column count from max cells per row
-        let num_cols = page_rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+        // Determine column count from max cells per row. When every row on a
+        // later page has an untagged blank, that is fewer than the table has,
+        // but the header cells that the rows name still show all its columns.
+        let is_sparse = is_sparse_tagged_table(st);
+        let names_columns = is_sparse && page_rows.iter().any(|row| row.columns.is_some());
+        let num_cols = if names_columns {
+            st.rows[0].cells.len()
+        } else {
+            page_rows.iter().map(|r| r.cells.len()).max().unwrap_or(0)
+        };
         if num_cols < 2 {
             continue;
         }
@@ -593,13 +607,19 @@ pub fn detect_tables_from_struct_tree(
             let header_cells = row.cells.iter().filter(|cell| cell.is_header).count();
             header_cells * 2 >= row.cells.len()
         });
-        let fallback_col_positions =
-            legacy_column_positions(&page_rows, &mcid_to_items, items, page, num_cols);
-        let sparse_columns = if is_sparse_tagged_table(st) && st.rows[0].cells.len() == num_cols {
+        let sparse_columns = if is_sparse && st.rows[0].cells.len() == num_cols {
             sparse_row_columns(&page_rows, &raw_rows, items, num_cols)
         } else {
             Vec::new()
         };
+        let fallback_col_positions = legacy_column_positions(
+            &page_rows,
+            &mcid_to_items,
+            items,
+            page,
+            num_cols,
+            &sparse_columns,
+        );
         let moved_rows = sparse_columns.iter().flatten().count();
         if moved_rows > 0 {
             debug!("page {page}: placed {moved_rows} rows with untagged blanks");
@@ -614,7 +634,9 @@ pub fn detect_tables_from_struct_tree(
             legacy_cells,
             legacy_item_indices,
         );
-        legacy_table.tagged_rows = moved_rows > 0;
+        // Rows whose cells name their headers are rows, whether or not a blank
+        // cell has a tag. Other producers may tag each line of a row as a row.
+        legacy_table.tagged_rows = is_sparse || st.rows.iter().any(|row| row.columns.is_some());
 
         let col_positions = infer_column_positions(&raw_rows, &fallback_col_positions, num_cols);
         let (aligned_cells, aligned_row_positions, mut aligned_item_indices) =
@@ -633,7 +655,7 @@ pub fn detect_tables_from_struct_tree(
         recover_unclaimed_header_row(
             &mut aligned_table,
             items,
-            has_ragged_rows && !first_row_has_tagged_header,
+            has_ragged_rows && !first_row_has_tagged_header && !names_columns,
         );
 
         let recovered_header = aligned_table.item_indices.len() > item_count_before_header
@@ -1362,12 +1384,11 @@ mod tests {
         assert_eq!(table.cells[1][4], "974.90");
         assert_eq!(table.cells[2][3..], ["6.48", "981.38"]);
 
-        // Named columns need no positions, so a page that shows only a part
-        // of the header keeps them.
+        // Without a usable header, the named row shows where the columns are.
         rows[0][0].1 = f32::NAN;
         let table = detect_named_columns(&rows, &[(1, &[0, 1, 2, 4])]);
         assert_eq!(table.cells[1][4], "974.90");
-        assert_eq!(table.cells[2][4], "");
+        assert_eq!(table.cells[2][2..], ["", "6.48", "981.38"]);
     }
 
     #[test]
@@ -1681,6 +1702,237 @@ mod tests {
         assert_eq!(tables[0].cells[1], ["10/02", "", "95.00"]);
     }
 
+    /// The rows of the second page of a table whose header is only on the
+    /// first. Each row comes with the columns that its cells name.
+    fn detect_second_page(
+        header: &[PlacedText],
+        rows: &[(Vec<PlacedText>, Option<&[usize]>)],
+    ) -> Table {
+        let mut items = Vec::new();
+        let mut tagged_rows = Vec::new();
+        let first_page = std::iter::once((header.to_vec(), None));
+        for (row, (cells, columns)) in first_page.chain(rows.iter().cloned()).enumerate() {
+            let page = if row == 0 { 1 } else { 2 };
+            let mut tagged = Vec::new();
+            for (text, x) in cells {
+                let mcid = items.len() as i64;
+                let y = 700.0 - row as f32 * 20.0;
+                items.push(make_item(text, x, y, page, Some(mcid)));
+                tagged.push(StructTableCell {
+                    is_header: row == 0,
+                    mcids: vec![(mcid, page)],
+                });
+            }
+            tagged_rows.push(StructTableRow {
+                cells: tagged,
+                columns: columns.map(<[usize]>::to_vec),
+            });
+        }
+        let tables =
+            detect_tables_from_struct_tree(&items, &[StructTable { rows: tagged_rows }], 2);
+        assert_eq!(tables.len(), 1);
+        tables.into_iter().next().unwrap()
+    }
+
+    fn statement_header() -> Vec<PlacedText> {
+        vec![
+            ("Date", 50.0),
+            ("Item", 110.0),
+            ("Debit", 215.0),
+            ("Credit", 310.0),
+            ("Balance", 405.0),
+        ]
+    }
+
+    #[test]
+    fn second_page_without_header_or_complete_row_keeps_every_column() {
+        let table = detect_second_page(
+            &statement_header(),
+            &[
+                (
+                    vec![
+                        ("10/07", 50.0),
+                        ("Rent", 110.0),
+                        ending_at("900.00", 240.0),
+                        ending_at("100.00", 440.0),
+                    ],
+                    Some(&[0, 1, 2, 4]),
+                ),
+                (
+                    vec![
+                        ("10/08", 50.0),
+                        ("Pay", 110.0),
+                        ending_at("1,500.00", 340.0),
+                        ending_at("1,600.00", 440.0),
+                    ],
+                    Some(&[0, 1, 3, 4]),
+                ),
+                // A second transaction of the day, printed without its date.
+                (
+                    vec![
+                        ("Fee", 110.0),
+                        ending_at("5.00", 240.0),
+                        ending_at("1,595.00", 440.0),
+                    ],
+                    Some(&[1, 2, 4]),
+                ),
+            ],
+        );
+        assert_eq!(
+            table.cells,
+            [
+                ["10/07", "Rent", "900.00", "", "100.00"],
+                ["10/08", "Pay", "", "1,500.00", "1,600.00"],
+                ["", "Fee", "5.00", "", "1,595.00"],
+            ]
+        );
+        assert!(super::super::table_to_markdown(&table).ends_with("||Fee|5.00||1,595.00|\n"));
+    }
+
+    #[test]
+    fn second_page_with_a_wholly_blank_column_keeps_it() {
+        // No credit on this page, and the last column is blank as well.
+        let table = detect_second_page(
+            &statement_header(),
+            &[
+                (
+                    vec![("10/07", 50.0), ("Rent", 110.0), ending_at("900.00", 240.0)],
+                    Some(&[0, 1, 2]),
+                ),
+                (
+                    vec![("10/08", 50.0), ending_at("5.00", 240.0)],
+                    Some(&[0, 2]),
+                ),
+            ],
+        );
+        assert_eq!(
+            table.cells,
+            [
+                ["10/07", "Rent", "900.00", "", ""],
+                ["10/08", "", "5.00", "", ""]
+            ]
+        );
+        assert_eq!(table.columns[..3], [50.0, 110.0, 210.0]);
+    }
+
+    #[test]
+    fn second_page_row_without_names_lines_up_with_the_named_rows() {
+        let rows: Vec<(Vec<PlacedText>, Option<&[usize]>)> = vec![
+            (
+                vec![
+                    ("10/07", 50.0),
+                    ("Rent", 110.0),
+                    ending_at("900.00", 240.0),
+                    ending_at("100.00", 440.0),
+                ],
+                Some(&[0, 1, 2, 4]),
+            ),
+            (
+                vec![
+                    ("10/08", 50.0),
+                    ("Pay", 110.0),
+                    ending_at("1,500.00", 340.0),
+                    ending_at("1,600.00", 440.0),
+                ],
+                Some(&[0, 1, 3, 4]),
+            ),
+            // The label spans several columns, so it names several headers.
+            (vec![("Closing", 50.0), ending_at("1,600.00", 440.0)], None),
+        ];
+        let table = detect_second_page(&statement_header(), &rows);
+        assert_eq!(table.cells[2], ["Closing", "", "", "", "1,600.00"]);
+
+        // The same page read from right to left.
+        let mirror = |cells: &[PlacedText]| -> Vec<PlacedText> {
+            let mirrored = |&(text, x): &PlacedText| (text, 500.0 - x - text.len() as f32 * 5.0);
+            cells.iter().map(mirrored).collect()
+        };
+        let mirrored: Vec<_> = rows.iter().map(|(cells, c)| (mirror(cells), *c)).collect();
+        let table = detect_second_page(&mirror(&statement_header()), &mirrored);
+        assert_eq!(table.cells[0], ["10/07", "Rent", "900.00", "", "100.00"]);
+        assert_eq!(table.cells[2], ["Closing", "", "", "", "1,600.00"]);
+    }
+
+    #[test]
+    fn second_page_cell_beside_the_named_columns_keeps_its_order() {
+        // No other cell shows whether the note stands under Item or Debit.
+        let table = detect_second_page(
+            &statement_header(),
+            &[
+                (
+                    vec![("10/07", 50.0), ending_at("100.00", 440.0)],
+                    Some(&[0, 4]),
+                ),
+                (vec![("10/08", 50.0), ("Note", 200.0)], None),
+            ],
+        );
+        assert_eq!(table.cells[1], ["10/08", "Note", "", "", ""]);
+    }
+
+    #[test]
+    fn second_page_without_names_or_a_complete_row_is_left_as_it_is_tagged() {
+        let table = detect_second_page(
+            &statement_header(),
+            &[
+                (vec![("10/07", 50.0), ending_at("100.00", 440.0)], None),
+                (vec![("10/08", 50.0), ending_at("5.00", 240.0)], None),
+            ],
+        );
+        assert_eq!(table.cells, [["10/07", "100.00"], ["10/08", "5.00"]]);
+    }
+
+    #[test]
+    fn text_above_the_second_page_does_not_replace_its_named_columns() {
+        let header = statement_header();
+        let cell = |mcid: i64, page: u32, is_header: bool| StructTableCell {
+            is_header,
+            mcids: vec![(mcid, page)],
+        };
+        let mut items: Vec<TextItem> = Vec::new();
+        for (mcid, &(text, x)) in header.iter().enumerate() {
+            items.push(make_item(text, x, 700.0, 1, Some(mcid as i64)));
+        }
+        // An untagged running head just above the table.
+        for (text, x) in [("Account", 50.0), ("12-34", 110.0), ("Page 2", 405.0)] {
+            items.push(make_item(text, x, 720.0, 2, None));
+        }
+        let mut rows = vec![StructTableRow {
+            cells: (0..5).map(|mcid| cell(mcid, 1, true)).collect(),
+            columns: None,
+        }];
+        let body = [
+            (
+                [("10/07", 50.0), ("900.00", 215.0), ("100.00", 405.0)],
+                [0, 2, 4],
+            ),
+            (
+                [("10/08", 50.0), ("1,500.00", 310.0), ("1,600.00", 405.0)],
+                [0, 3, 4],
+            ),
+        ];
+        let mut mcid = 5;
+        for (row, (cells, columns)) in body.into_iter().enumerate() {
+            let mut tagged = Vec::new();
+            for (text, x) in cells {
+                items.push(make_item(text, x, 700.0 - row as f32 * 20.0, 2, Some(mcid)));
+                tagged.push(cell(mcid, 2, false));
+                mcid += 1;
+            }
+            rows.push(StructTableRow {
+                cells: tagged,
+                columns: Some(columns.to_vec()),
+            });
+        }
+        let tables = detect_tables_from_struct_tree(&items, &[StructTable { rows }], 2);
+        assert_eq!(
+            tables[0].cells,
+            [
+                ["10/07", "", "900.00", "", "100.00"],
+                ["10/08", "", "", "1,500.00", "1,600.00"],
+            ]
+        );
+    }
+
     #[test]
     fn cells_without_usable_positions_are_left_alone() {
         for x in [f32::NAN, f32::INFINITY] {
@@ -1707,6 +1959,27 @@ mod tests {
                 "|---|---|---|\n",
                 "|10/01|Transfer from savings||\n",
                 "||Interest|15,777.25|\n",
+            )
+        );
+    }
+
+    #[test]
+    fn row_with_a_tagged_blank_first_cell_stays_a_row_of_its_own() {
+        // Every blank has a tag, so no row is short, but the cells name their
+        // headers: the rows are known to be rows.
+        let rows = [
+            vec![("Date", 50.0), ("Description", 110.0), ("Balance", 250.0)],
+            vec![("10/01", 50.0), ("Transfer", 110.0), ("20.00", 250.0)],
+            vec![("", 50.0), ("Interest", 110.0), ("25.00", 250.0)],
+        ];
+        let named: [(usize, &[usize]); 2] = [(1, &[0, 1, 2]), (2, &[0, 1, 2])];
+        assert_eq!(
+            super::super::table_to_markdown(&detect_named_columns(&rows, &named)),
+            concat!(
+                "|Date|Description|Balance|\n",
+                "|---|---|---|\n",
+                "|10/01|Transfer|20.00|\n",
+                "||Interest|25.00|\n",
             )
         );
     }

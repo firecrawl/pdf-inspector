@@ -26,11 +26,18 @@ version and date. Earlier releases are described in their
   Chrome writes it. A row without usable names is matched to the columns
   that the positions of all the table's cells show, also when every row has
   a blank, and a cell whose column stays open keeps its place in the order
-  of the tags. A row placed this way whose first cell is blank stays a row
-  of its own, a small raised number stays in its own tagged cell, and
+  of the tags. A small raised number stays in its own tagged cell, and
   per-page Markdown reads the same tags. A tagged table that would be laid
   out as more than 500,000 cells is left to the other table detectors
   ([#679](https://github.com/firecrawl/pdf-inspector/pull/679)).
+- A tagged table whose cells name their headers keeps all its columns on
+  later pages that repeat neither the header nor a complete row, is not cut
+  in two at a wide gap between its columns, and keeps a row whose first
+  cell is blank as a row of its own
+  ([#679](https://github.com/firecrawl/pdf-inspector/pull/679)).
+- A table that continues on a page without a repeated header no longer
+  loses the first row of that page
+  ([#648](https://github.com/firecrawl/pdf-inspector/pull/648)).
 
 ## [1.27.2] - 2026-12-03
 
