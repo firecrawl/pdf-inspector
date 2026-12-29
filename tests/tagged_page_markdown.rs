@@ -284,6 +284,7 @@ fn each_page_of_a_statement_keeps_its_rows_and_columns() {
         let document = process_pdf_mem(&pdf).expect("parse the statement");
         let document = document.markdown.unwrap();
         let pages = extract_pages_markdown_mem(&pdf, None).expect("extract every page");
+        assert_eq!(pages.pages.len(), STATEMENT_PAGES.len());
         for (rows, page) in STATEMENT_PAGES.iter().zip(&pages.pages) {
             let alone = extract_pages_markdown_mem(&pdf, Some(&[page.page])).unwrap();
             for row in markdown_rows(rows) {

@@ -130,8 +130,17 @@ pub(super) fn recover_columns(
     }
     // A row with text in every column, normally the header, anchors the rest.
     // On a page without one, the cells that name their columns do.
-    let is_complete = |row: &TaggedRow| row.cells.len() == width && row.middles().len() == width;
-    let shows_direction = |row: &TaggedRow| row.columns.is_some() && row.middles().len() > 1;
+    // Either must stand on the page in the order of its tags, from either side.
+    let is_in_order = |row: &TaggedRow| {
+        let middles = row.middles();
+        middles.windows(2).all(|pair| pair[0] < pair[1])
+            || middles.windows(2).all(|pair| pair[0] > pair[1])
+    };
+    let is_complete = |row: &TaggedRow| {
+        row.cells.len() == width && row.middles().len() == width && is_in_order(row)
+    };
+    let shows_direction =
+        |row: &TaggedRow| row.columns.is_some() && row.middles().len() > 1 && is_in_order(row);
     let complete = rows.iter().position(is_complete);
     let Some(guide) = complete.or_else(|| rows.iter().position(shows_direction)) else {
         return named;
@@ -156,9 +165,6 @@ pub(super) fn recover_columns(
         },
         None => Anchor::from_named_cells(&rows, width),
     };
-    if anchor.columns.iter().all(Option::is_none) {
-        return named;
-    }
 
     let bands = match_bands(find_bands(&rows, &anchor, word_space), width);
     rows.iter()

@@ -1392,6 +1392,29 @@ mod tests {
     }
 
     #[test]
+    fn header_set_in_another_order_than_its_tags_is_not_a_guide() {
+        let mut rows = wide_statement(&[
+            vec![
+                ("10/01", 50.0),
+                ("LOAN PMT", 110.0),
+                ending_at("25.10", 340.0),
+                ending_at("974.90", 540.0),
+            ],
+            vec![
+                ("10/06", 50.0),
+                ("MOBILE DEPOSIT", 110.0),
+                ending_at("6.48", 440.0),
+                ending_at("981.38", 540.0),
+            ],
+        ]);
+        // "Date" is tagged first but stands last on the page.
+        rows[0][0].1 = 560.0;
+        let table = detect_named_columns(&rows, &[(1, &[0, 1, 2, 4])]);
+        assert_eq!(table.cells[1][2..], ["25.10", "", "974.90"]);
+        assert_eq!(table.cells[2][2..], ["", "6.48", "981.38"]);
+    }
+
+    #[test]
     fn band_that_spills_past_its_header_keeps_its_column() {
         // Most credits are wider than their column and reach under Fee.
         let table = detect_untagged_blanks(&[
