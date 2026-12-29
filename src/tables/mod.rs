@@ -37,10 +37,12 @@ mod financial;
 mod format;
 mod grid;
 pub mod structured;
+mod structured_table;
 
 pub use detect_heuristic::detect_tables;
 pub(crate) use detect_heuristic::{
-    content_width, detect_tables_with_page_width, is_table_of_contents,
+    content_width, detect_tables_with_page_width, detect_tables_with_page_width_and_anchors,
+    is_table_of_contents,
 };
 pub use detect_lines::detect_tables_from_lines;
 pub(crate) use detect_lines::{
@@ -54,6 +56,8 @@ pub use detect_struct::detect_tables_from_struct_tree;
 pub(crate) use format::is_complete_data_table;
 pub use format::table_to_markdown;
 pub use structured::{cells_to_markdown, StructuredCell};
+pub(crate) use structured_table::{apply_limits, build_structured_table, into_page_frame};
+pub use structured_table::{StructuredTable, TableLimits};
 
 use crate::types::TextItem;
 

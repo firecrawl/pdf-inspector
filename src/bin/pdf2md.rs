@@ -95,6 +95,61 @@ fn format_document_info(result: &pdf_inspector::PdfProcessResult) -> String {
 }
 
 /// An sRGB colour as a JSON array `[r,g,b]`, or `null` when unknown.
+fn format_bbox(bbox: &[f32; 4]) -> String {
+    format!(
+        "[{:.2},{:.2},{:.2},{:.2}]",
+        bbox[0], bbox[1], bbox[2], bbox[3]
+    )
+}
+
+/// `--tables-json`: every detected table as a grid.
+fn format_tables_json(result: &pdf_inspector::PdfProcessResult) -> String {
+    let tables: Vec<String> = result
+        .tables
+        .iter()
+        .map(|table| {
+            let cells: Vec<String> = table
+                .cells
+                .iter()
+                .map(|cell| {
+                    format!(
+                        r#"{{"row":{},"col":{},"rowspan":{},"colspan":{},"is_header":{},"text":"{}","bbox":{}}}"#,
+                        cell.row,
+                        cell.col,
+                        cell.rowspan,
+                        cell.colspan,
+                        cell.is_header,
+                        json_escape(&cell.text),
+                        format_bbox(&cell.page_pt_bbox)
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"page":{},"bbox":{},"n_rows":{},"n_cols":{},"header_rows":{},"truncated":{},"cells":[{}]}}"#,
+                table.page,
+                format_bbox(&table.bbox),
+                table.n_rows,
+                table.n_cols,
+                table.header_rows,
+                table.truncated,
+                cells.join(",")
+            )
+        })
+        .collect();
+    let ocr_pages: Vec<String> = result
+        .pages_needing_ocr
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    format!(
+        r#"{{"page_count":{},"pages_needing_ocr":[{}],"tables_truncated":{},"tables":[{}]}}"#,
+        result.page_count,
+        ocr_pages.join(","),
+        result.tables_truncated,
+        tables.join(",")
+    )
+}
+
 fn format_color(color: Option<[u8; 3]>) -> String {
     color
         .map(|[r, g, b]| format!("[{r},{g},{b}]"))
@@ -410,6 +465,8 @@ mod tests {
             layout: pdf_inspector::LayoutComplexity::default(),
             has_encoding_issues: false,
             cmap_gaps: Vec::new(),
+            tables: Vec::new(),
+            tables_truncated: false,
         };
         assert_eq!(
             format_document_info(&result),
@@ -558,6 +615,7 @@ fn print_usage(argv0: &str) {
     eprintln!("Options:");
     eprintln!("  --json              Output result as JSON");
     eprintln!("  --items-json        Output positioned TextItem JSON");
+    eprintln!("  --tables-json       Output detected tables as structured grids (JSON)");
     eprintln!("  --raw               Output only markdown (no headers)");
     eprintln!("  --compact           Collapse token-heavy source formatting such as dot leaders");
     eprintln!("  --pages             Insert page break markers (<!-- Page N -->)");
@@ -626,6 +684,7 @@ fn main() {
     let pdf_path = positionals[0].as_str();
     let json_output = args.iter().any(|a| a == "--json");
     let items_json_output = args.iter().any(|a| a == "--items-json");
+    let tables_json_output = args.iter().any(|a| a == "--tables-json");
     let raw_output = args.iter().any(|a| a == "--raw");
     let compact_output = args.iter().any(|a| a == "--compact");
     let page_numbers = args.iter().any(|a| a == "--pages");
@@ -813,7 +872,9 @@ fn main() {
         ProcessMode::Full
     };
 
-    let mut options = PdfOptions::new().mode(process_mode);
+    let mut options = PdfOptions::new()
+        .mode(process_mode)
+        .tables(tables_json_output);
     if compact_output {
         options.markdown.profile = pdf_inspector::MarkdownProfile::Compact;
     }
@@ -825,7 +886,9 @@ fn main() {
 
     match process_pdf_with_options(pdf_path, options) {
         Ok(result) => {
-            if detect_only || analyze {
+            if tables_json_output {
+                println!("{}", format_tables_json(&result));
+            } else if detect_only || analyze {
                 // Non-full modes: output detection/analysis info
                 let pdf_type_str = match result.pdf_type {
                     PdfType::TextBased => "text_based",

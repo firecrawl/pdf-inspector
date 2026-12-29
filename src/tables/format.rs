@@ -293,10 +293,29 @@ fn ends_like_incomplete_phrase(cell: &str) -> bool {
 
 /// Clean up table cells: merge continuation rows, extract footnotes, remove empty rows
 fn clean_table_cells(cells: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<String>) {
+    let cleaned = clean_table_cells_with_sources(cells);
+    (cleaned.rows, cleaned.footnotes)
+}
+
+/// Table cells after formatting cleanup, with the source rows each cleaned
+/// row was merged from.
+pub(crate) struct CleanedCells {
+    pub rows: Vec<Vec<String>>,
+    /// `sources[i]` lists the indices into the input rows merged into
+    /// `rows[i]`, in order.
+    pub sources: Vec<Vec<usize>>,
+    pub footnotes: Vec<String>,
+}
+
+/// The cleanup [`table_to_markdown`] applies (empty rows dropped, footnote
+/// rows extracted, continuation rows merged), keeping track of which input
+/// rows each output row came from so callers can carry geometry along.
+pub(crate) fn clean_table_cells_with_sources(cells: &[Vec<String>]) -> CleanedCells {
     let mut cleaned: Vec<Vec<String>> = Vec::new();
+    let mut sources: Vec<Vec<usize>> = Vec::new();
     let mut footnotes: Vec<String> = Vec::new();
 
-    for row in cells {
+    for (row_index, row) in cells.iter().enumerate() {
         // Check if this row is empty
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
@@ -465,6 +484,9 @@ fn clean_table_cells(cells: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<String>) {
 
         if is_continuation {
             // Merge with previous row
+            if let Some(merged) = sources.last_mut() {
+                merged.push(row_index);
+            }
             if let Some(prev_row) = cleaned.last_mut() {
                 for (col_idx, cell) in row.iter().enumerate() {
                     let cell_text = cell.trim();
@@ -479,10 +501,15 @@ fn clean_table_cells(cells: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<String>) {
         } else {
             // Regular row - add as new row
             cleaned.push(row.iter().map(|c| c.trim().to_string()).collect());
+            sources.push(vec![row_index]);
         }
     }
 
-    (cleaned, footnotes)
+    CleanedCells {
+        rows: cleaned,
+        sources,
+        footnotes,
+    }
 }
 
 /// Check if a cell value indicates a footnote row

@@ -71,6 +71,7 @@ pub use markdown::{
 };
 pub use math::{extract_math_latex_in_regions_mem, MathGate, MathRegionLatex, PageMathRegions};
 pub use process_mode::ProcessMode;
+pub use tables::{StructuredCell, StructuredTable, TableLimits};
 pub use types::{BoldSource, LayoutComplexity, PdfLine, PdfRect, TextItem};
 
 use lopdf::Document;
@@ -234,6 +235,13 @@ pub struct PdfProcessResult {
     /// empty in [`ProcessMode::DetectOnly`], which decodes no text;
     /// otherwise empty when every such code had an entry.
     pub cmap_gaps: Vec<FontCMapGaps>,
+    /// Detected tables as structured grids, in page order and top to bottom
+    /// within a page. Populated only when [`PdfOptions::tables`] is set (see
+    /// [`extract_tables_mem`]); empty when no Markdown could be produced.
+    pub tables: Vec<tables::StructuredTable>,
+    /// `true` when [`TableLimits::max_total_cells`] stopped table output
+    /// before every detected table was returned.
+    pub tables_truncated: bool,
 }
 
 // =========================================================================
@@ -264,6 +272,11 @@ pub struct PdfOptions {
     /// Password for decrypting an encrypted PDF. `None` falls back to the
     /// empty password (owner-only encryption).
     pub password: Option<String>,
+    /// Also return detected tables as structured grids in
+    /// [`PdfProcessResult::tables`] (only used in [`ProcessMode::Full`]).
+    pub tables: bool,
+    /// Size bounds for structured table output.
+    pub table_limits: TableLimits,
 }
 
 // Manual `Debug` so the password is never leaked through debug logging or a
@@ -276,6 +289,8 @@ impl std::fmt::Debug for PdfOptions {
             .field("markdown", &self.markdown)
             .field("page_filter", &self.page_filter)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("tables", &self.tables)
+            .field("table_limits", &self.table_limits)
             .finish()
     }
 }
@@ -288,6 +303,8 @@ impl Default for PdfOptions {
             markdown: MarkdownOptions::default(),
             page_filter: None,
             password: None,
+            tables: false,
+            table_limits: TableLimits::default(),
         }
     }
 }
@@ -330,6 +347,18 @@ impl PdfOptions {
         self
     }
 
+    /// Also return detected tables as structured grids.
+    pub fn tables(mut self, tables: bool) -> Self {
+        self.tables = tables;
+        self
+    }
+
+    /// Set the size bounds for structured table output.
+    pub fn table_limits(mut self, limits: TableLimits) -> Self {
+        self.table_limits = limits;
+        self
+    }
+
     /// Set the password used to decrypt an encrypted PDF.
     pub fn password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
@@ -347,6 +376,21 @@ impl PdfOptions {
 /// `process_pdf_with_options(path, PdfOptions::new())`.
 pub fn process_pdf<P: AsRef<Path>>(path: P) -> Result<PdfProcessResult, PdfError> {
     process_pdf_with_options(path, PdfOptions::new())
+}
+
+/// Full processing plus every detected table as a structured grid in
+/// [`PdfProcessResult::tables`].
+///
+/// Equivalent to `process_pdf_with_options(path, PdfOptions::new().tables(true))`.
+/// Check [`PdfProcessResult::pages_needing_ocr`]: tables on pages without a
+/// usable text layer are not found.
+pub fn extract_tables<P: AsRef<Path>>(path: P) -> Result<PdfProcessResult, PdfError> {
+    process_pdf_with_options(path, PdfOptions::new().tables(true))
+}
+
+/// In-memory variant of [`extract_tables`].
+pub fn extract_tables_mem(buffer: &[u8]) -> Result<PdfProcessResult, PdfError> {
+    process_pdf_mem_with_options(buffer, PdfOptions::new().tables(true))
 }
 
 /// Fast metadata-only detection — no text extraction or markdown generation.
@@ -4619,6 +4663,8 @@ fn process_document(
             layout: LayoutComplexity::default(),
             has_encoding_issues: false,
             cmap_gaps: Vec::new(),
+            tables: Vec::new(),
+            tables_truncated: false,
         });
     }
 
@@ -4643,6 +4689,8 @@ fn process_document(
             layout: LayoutComplexity::default(),
             has_encoding_issues: false,
             cmap_gaps: Vec::new(),
+            tables: Vec::new(),
+            tables_truncated: false,
         });
     }
 
@@ -4722,6 +4770,7 @@ fn process_document(
         })
         .unwrap_or((None, Vec::new()));
 
+    let mut structured_tables: Vec<tables::StructuredTable> = Vec::new();
     let (
         markdown,
         layout,
@@ -4735,7 +4784,7 @@ fn process_document(
             (items, rects, lines),
             page_thresholds,
             gid_encoded_pages,
-            _page_rotations,
+            page_rotations,
             cmap_coverage,
         )) => {
             let mut ocr_reasons_by_page = BTreeMap::new();
@@ -4841,6 +4890,26 @@ fn process_document(
                 &lines,
                 &chart_regions,
             );
+
+            if options.tables && options.mode == ProcessMode::Full {
+                let user_space = markdown::structured_tables_from_items(
+                    items.clone(),
+                    options.markdown.clone(),
+                    &rects,
+                    &lines,
+                    markdown::MarkdownDocumentContext {
+                        page_thresholds: &page_thresholds,
+                        struct_roles: struct_roles.as_ref(),
+                        struct_tables: &struct_tables,
+                        page_count,
+                        prefiltered_page_number_pages: Some(&removed_pages),
+                        prefiltered_page_number_mask: Some(removal_mask.as_slice()),
+                        precomputed_chart_regions: Some(&chart_regions),
+                    },
+                );
+                structured_tables =
+                    structured_tables_in_page_frame(&doc, user_space, &page_rotations);
+            }
 
             let md = if options.mode == ProcessMode::Analyze {
                 None
@@ -4974,6 +5043,13 @@ fn process_document(
         markdown
     };
 
+    // Tables follow the Markdown: none when its text was judged unusable.
+    let (tables, tables_truncated) = if markdown.is_some() {
+        limit_structured_tables(structured_tables, &options.table_limits)
+    } else {
+        (Vec::new(), false)
+    };
+
     Ok(PdfProcessResult {
         pdf_type,
         markdown,
@@ -5000,7 +5076,66 @@ fn process_document(
         layout,
         has_encoding_issues,
         cmap_gaps,
+        tables,
+        tables_truncated,
     })
+}
+
+/// Move structured tables built in PDF user space into each page's
+/// visible-page-box frame (top-left origin) and order them by page, then
+/// top to bottom.
+fn structured_tables_in_page_frame(
+    doc: &Document,
+    mut user_space: Vec<tables::StructuredTable>,
+    page_rotations: &extractor::PageRotations,
+) -> Vec<tables::StructuredTable> {
+    let pages = doc.get_pages();
+    for table in &mut user_space {
+        let page_box = pages
+            .get(&table.page)
+            .and_then(|&id| extractor::visible_page_box(doc, id))
+            .unwrap_or(extractor::PageBox::LETTER);
+        let rotation = page_rotations
+            .get(&table.page)
+            .copied()
+            .unwrap_or(extractor::geometry::PageRotation::Upright);
+        let (dx, dy) = page_box.shift(rotation);
+        let height = page_box.height();
+        let coords = RegionCoordSpace::from(rotation);
+        tables::into_page_frame(table, |r| {
+            extracted_bbox_to_page_top_left(
+                [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy],
+                height,
+                coords,
+            )
+        });
+    }
+    user_space.sort_by(|a, b| {
+        a.page
+            .cmp(&b.page)
+            .then(a.bbox[1].total_cmp(&b.bbox[1]))
+            .then(a.bbox[0].total_cmp(&b.bbox[0]))
+    });
+    user_space
+}
+
+/// Apply [`TableLimits`] to a document's tables. Returns the kept tables and
+/// whether the document-wide cell budget dropped any.
+fn limit_structured_tables(
+    tables: Vec<tables::StructuredTable>,
+    limits: &TableLimits,
+) -> (Vec<tables::StructuredTable>, bool) {
+    let mut kept = Vec::with_capacity(tables.len());
+    let mut total = 0usize;
+    for mut table in tables {
+        let cells = tables::apply_limits(&mut table, limits);
+        if total.saturating_add(cells) > limits.max_total_cells {
+            return (kept, true);
+        }
+        total += cells;
+        kept.push(table);
+    }
+    (kept, false)
 }
 
 /// The fonts whose CMap lacked an entry for a code shown through it, with

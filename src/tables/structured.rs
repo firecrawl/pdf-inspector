@@ -12,6 +12,7 @@
 //! Cell text is supplied separately by the caller (typically by overlap-
 //! testing PDF text items against each cell's page-PDF-pt bbox).
 
+use super::TableLimits;
 use std::collections::{HashMap, HashSet};
 
 /// A single resolved cell, with both structural metadata and its bbox in
@@ -62,7 +63,31 @@ pub(crate) struct CellSlot {
 /// Cells inside `<thead>` and any `<th>` cells are flagged as headers.
 /// rowspan/colspan attributes are honoured and prior-row rowspans push
 /// later-row cells to the right.
+///
+/// The grid is bounded by the default [`TableLimits`]: see
+/// [`parse_structure_with_limits`].
 pub(crate) fn parse_structure(tokens: &[String]) -> Vec<CellSlot> {
+    parse_structure_with_limits(tokens, &TableLimits::default()).0
+}
+
+/// [`parse_structure`] under explicit bounds. Spans are clipped to
+/// `max_span` and to the row and column bounds; parsing stops at the first
+/// cell that would take the grid past `max_rows`, `max_cols` or `max_cells`
+/// (rows x columns). Cells of a table nested inside a cell are skipped:
+/// their bboxes would otherwise be paired with outer cells. Returns the
+/// slots and whether any bound cut the grid.
+pub(crate) fn parse_structure_with_limits(
+    tokens: &[String],
+    limits: &TableLimits,
+) -> (Vec<CellSlot>, bool) {
+    let max_span = limits.max_span.max(1);
+    let max_rows = limits.max_rows.max(1);
+    let max_cols = limits.max_cols.max(1);
+    let max_cells = limits.max_cells.max(1);
+    let mut truncated = false;
+    let mut rows_end: usize = 0;
+    let mut cols_end: usize = 0;
+    let mut table_depth: usize = 0;
     let mut slots: Vec<CellSlot> = Vec::new();
     let mut occupied: HashSet<(usize, usize)> = HashSet::new();
     let mut row: usize = 0;
@@ -70,10 +95,48 @@ pub(crate) fn parse_structure(tokens: &[String]) -> Vec<CellSlot> {
     let mut bbox_idx: usize = 0;
     let mut in_thead = false;
     let mut started_first_row = false;
+    let fits = |row: usize,
+                col: usize,
+                rowspan: usize,
+                colspan: usize,
+                rows_end: &mut usize,
+                cols_end: &mut usize| {
+        let new_rows = (*rows_end).max(row.saturating_add(rowspan));
+        let new_cols = (*cols_end).max(col.saturating_add(colspan));
+        if new_rows > max_rows
+            || new_cols > max_cols
+            || new_rows.saturating_mul(new_cols) > max_cells
+        {
+            return false;
+        }
+        *rows_end = new_rows;
+        *cols_end = new_cols;
+        true
+    };
 
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].trim();
+        if tok == "<table>" || tok.starts_with("<table ") {
+            table_depth += 1;
+        } else if tok == "</table>" {
+            table_depth = table_depth.saturating_sub(1);
+        }
+        if table_depth > 1 {
+            // Inside a nested table: its cells are skipped, but its bboxes
+            // still occupy positions in the parallel bbox list.
+            if tok == "<td></td>" || tok == "<th></th>" {
+                bbox_idx += 1;
+            } else if tok == "<td" || tok == "<th" {
+                while i < tokens.len() && tokens[i].trim() != ">" {
+                    i += 1;
+                }
+                bbox_idx += 1;
+            }
+            truncated = true;
+            i += 1;
+            continue;
+        }
         match tok {
             "<thead>" => {
                 in_thead = true;
@@ -92,6 +155,10 @@ pub(crate) fn parse_structure(tokens: &[String]) -> Vec<CellSlot> {
                 let is_th = tok == "<th></th>";
                 while occupied.contains(&(row, col)) {
                     col += 1;
+                }
+                if !fits(row, col, 1, 1, &mut rows_end, &mut cols_end) {
+                    truncated = true;
+                    break;
                 }
                 slots.push(CellSlot {
                     row,
@@ -123,6 +190,22 @@ pub(crate) fn parse_structure(tokens: &[String]) -> Vec<CellSlot> {
                 while occupied.contains(&(row, col)) {
                     col += 1;
                 }
+                let clipped_rowspan = rowspan
+                    .min(max_span)
+                    .min(max_rows.saturating_sub(row))
+                    .max(1);
+                let clipped_colspan = colspan
+                    .min(max_span)
+                    .min(max_cols.saturating_sub(col))
+                    .max(1);
+                if clipped_rowspan != rowspan || clipped_colspan != colspan {
+                    truncated = true;
+                }
+                let (rowspan, colspan) = (clipped_rowspan, clipped_colspan);
+                if !fits(row, col, rowspan, colspan, &mut rows_end, &mut cols_end) {
+                    truncated = true;
+                    break;
+                }
                 slots.push(CellSlot {
                     row,
                     col,
@@ -145,7 +228,7 @@ pub(crate) fn parse_structure(tokens: &[String]) -> Vec<CellSlot> {
         i += 1;
     }
 
-    slots
+    (slots, truncated)
 }
 
 /// Parse an attribute fragment like ` colspan="4"` or `rowspan='2'`.
@@ -456,6 +539,83 @@ pub fn cells_to_markdown(cells: &[StructuredCell]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn toks(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn spans_are_clipped_to_the_limits() {
+        let tokens = toks(&[
+            "<table>",
+            "<tr>",
+            "<td",
+            " colspan=\"4000000000\"",
+            " rowspan=\"99999\"",
+            ">",
+            "</td>",
+            "</tr>",
+            "</table>",
+        ]);
+        let limits = TableLimits::default();
+        let (slots, truncated) = parse_structure_with_limits(&tokens, &limits);
+        assert!(truncated);
+        assert_eq!(slots.len(), 1);
+        assert!(slots[0].colspan <= limits.max_span && slots[0].rowspan <= limits.max_span);
+        assert!(slots[0].colspan * slots[0].rowspan <= limits.max_cells);
+    }
+
+    #[test]
+    fn parsing_stops_at_the_cell_budget() {
+        let mut tokens = vec!["<table>".to_string()];
+        for _ in 0..50 {
+            tokens.push("<tr>".into());
+            for _ in 0..4 {
+                tokens.push("<td></td>".into());
+            }
+            tokens.push("</tr>".into());
+        }
+        tokens.push("</table>".into());
+        let limits = TableLimits {
+            max_cells: 40,
+            ..TableLimits::default()
+        };
+        let (slots, truncated) = parse_structure_with_limits(&tokens, &limits);
+        assert!(truncated);
+        let rows = slots.iter().map(|s| s.row + s.rowspan).max().unwrap();
+        let cols = slots.iter().map(|s| s.col + s.colspan).max().unwrap();
+        assert!(rows * cols <= 40, "{rows}x{cols}");
+        assert_eq!(slots.len(), 40);
+        let (all, truncated) = parse_structure_with_limits(&tokens, &TableLimits::default());
+        assert!(!truncated);
+        assert_eq!(all.len(), 200);
+    }
+
+    #[test]
+    fn nested_table_cells_are_skipped_and_keep_bbox_pairing() {
+        let tokens = toks(&[
+            "<table>",
+            "<tr>",
+            "<td>",
+            "<table>",
+            "<tr>",
+            "<td></td>",
+            "<td></td>",
+            "</tr>",
+            "</table>",
+            "</td>",
+            "<td></td>",
+            "</tr>",
+            "</table>",
+        ]);
+        let (slots, truncated) = parse_structure_with_limits(&tokens, &TableLimits::default());
+        assert!(truncated);
+        // The outer `<td>` (no attribute form) is not a cell token in this
+        // grammar; the nested table's two cells take bboxes 0 and 1, so
+        // the outer empty cell pairs with bbox 2.
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].bbox_idx, 2);
+    }
 
     fn t(s: &str) -> String {
         s.to_string()
