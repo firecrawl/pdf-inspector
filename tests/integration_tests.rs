@@ -11062,3 +11062,112 @@ fn test_renumbered_subset_whose_program_reads_the_renumbered_codes_is_remapped()
     );
     assert_eq!(read, ["(2)(4)"]);
 }
+
+#[test]
+fn image_based_document_keeps_text_pages_out_of_ocr_list() {
+    // Issue #692: once a document classifies as image_based, pages that carry
+    // a decodable text layer must not be routed to OCR.
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let image_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        vec![255u8, 0, 0],
+    ));
+
+    let mut kids = Vec::new();
+    for page_index in 1..=5u32 {
+        let has_text = page_index == 1 || page_index == 3;
+        let operations = if has_text {
+            vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 10.into()]),
+                Operation::new("Td", vec![20.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("I")]),
+                Operation::new("ET", vec![]),
+            ]
+        } else {
+            vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![
+                        100.into(),
+                        0.into(),
+                        0.into(),
+                        100.into(),
+                        0.into(),
+                        0.into(),
+                    ],
+                ),
+                Operation::new("Do", vec!["Im1".into()]),
+                Operation::new("Q", vec![]),
+            ]
+        };
+        let content = Content { operations }.encode().unwrap();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content));
+        let resources = if has_text {
+            dictionary! { "Font" => dictionary! { "F1" => font_id } }
+        } else {
+            dictionary! { "XObject" => dictionary! { "Im1" => image_id } }
+        };
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources,
+            "Contents" => content_id,
+        });
+        kids.push(page_id.into());
+    }
+    doc.objects.insert(
+        pages_id,
+        dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => 5,
+        }
+        .into(),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let result = detect_pdf_type_mem_with_config(
+        &bytes,
+        DetectionConfig {
+            strategy: ScanStrategy::Full,
+            ..DetectionConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        result.pdf_type,
+        PdfType::ImageBased,
+        "document with mostly image-only pages should classify as ImageBased"
+    );
+    assert_eq!(
+        result.pages_needing_ocr,
+        vec![2, 4, 5],
+        "only the image-only pages should be routed to OCR"
+    );
+}
