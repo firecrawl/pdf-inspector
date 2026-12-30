@@ -715,15 +715,22 @@ fn extract_pages_markdown_mem_impl(
 
         let page_1idx = page_0idx + 1;
 
-        // Partition items, removal decisions, and rects for this page only.
-        let (page_items, page_number_removal_mask): (Vec<TextItem>, Vec<bool>) = all_items
+        let page_pairs: Vec<(TextItem, bool)> = all_items
             .iter()
             .zip(&page_number_removal_mask)
-            .filter(|(item, _)| {
-                item.page == page_1idx
-                    && !repeated_header_footer_items.contains(&HeaderFooterItemKey::from(*item))
-            })
+            .filter(|(item, _)| item.page == page_1idx)
             .map(|(item, remove)| (item.clone(), *remove))
+            .collect();
+
+        let had_only_removed_page_numbers =
+            !page_pairs.is_empty() && page_pairs.iter().all(|(_, removed)| *removed);
+
+        // Partition items, removal decisions, and rects for this page only.
+        let (page_items, page_number_removal_mask): (Vec<TextItem>, Vec<bool>) = page_pairs
+            .into_iter()
+            .filter(|(item, _)| {
+                !repeated_header_footer_items.contains(&HeaderFooterItemKey::from(item))
+            })
             .unzip();
 
         let page_rects: Vec<PdfRect> = all_rects
@@ -835,7 +842,7 @@ fn extract_pages_markdown_mem_impl(
         let ocr_reason = page_ocr_reason(&ocr_reasons_by_page, page_1idx);
 
         let needs_ocr = ocr_reason.is_some()
-            || md.trim().is_empty()
+            || (md.trim().is_empty() && !had_only_removed_page_numbers)
             || has_gid
             || is_garbage_text(&md)
             || has_template_image
