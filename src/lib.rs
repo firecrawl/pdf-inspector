@@ -2826,7 +2826,7 @@ pub struct TsrTableInput {
     /// cell bboxes from image-pixels back to PDF points.
     pub render_dpi: f32,
     /// Raw structure tokens emitted by the TSR model, in document order.
-    /// See [`tables::structured::parse_structure`] for the accepted grammar.
+    /// See [`tables::structured::parse_structure_with_limits`] for the accepted grammar.
     pub structure_tokens: Vec<String>,
     /// One bbox per cell (in document order, parallel to the cell open-tags
     /// in `structure_tokens`). May be 4-element `[x1,y1,x2,y2]` or
@@ -2850,7 +2850,9 @@ pub struct TsrTableInput {
 /// rendering, debug overlays, or per-cell post-processing.
 ///
 /// Inputs whose page is out of range or whose tokens parse to zero cells
-/// produce an empty `Vec`.
+/// produce an empty `Vec`. Structure-token spans and grid dimensions are
+/// bounded by [`TableLimits::default`] (logging a warning if any input is
+/// clipped or stopped at the cell budget).
 ///
 /// See [`extract_tables_with_structure_mem`] if you just want the rendered
 /// markdown.
@@ -2859,7 +2861,8 @@ pub fn extract_tables_with_structure_cells_mem(
     inputs: &[TsrTableInput],
 ) -> Result<Vec<Vec<tables::StructuredCell>>, PdfError> {
     use tables::structured::{
-        cell_px_to_page_pt, normalize_cell_bands, parse_structure, polygon_to_aabb, StructuredCell,
+        cell_px_to_page_pt, normalize_cell_bands, parse_structure_with_limits, polygon_to_aabb,
+        StructuredCell,
     };
 
     validate_pdf_bytes(buffer)?;
@@ -2922,7 +2925,14 @@ pub fn extract_tables_with_structure_cells_mem(
 
         let crop_origin = [input.crop_pdf_pt_bbox[0], input.crop_pdf_pt_bbox[1]];
 
-        let slots = parse_structure(&input.structure_tokens);
+        let (slots, truncated) =
+            parse_structure_with_limits(&input.structure_tokens, &TableLimits::default());
+        if truncated {
+            log::warn!(
+                "TSR structure tokens on page {} truncated to TableLimits::default()",
+                page_1idx
+            );
+        }
         if slots.is_empty() {
             results.push(Vec::new());
             continue;
@@ -4771,6 +4781,7 @@ fn process_document(
         .unwrap_or((None, Vec::new()));
 
     let mut structured_tables: Vec<tables::StructuredTable> = Vec::new();
+    let mut structured_tables_truncated = false;
     let (
         markdown,
         layout,
@@ -4892,7 +4903,7 @@ fn process_document(
             );
 
             if options.tables && options.mode == ProcessMode::Full {
-                let user_space = markdown::structured_tables_from_items(
+                let (user_space, budget_hit) = markdown::structured_tables_from_items(
                     items.clone(),
                     options.markdown.clone(),
                     &rects,
@@ -4906,7 +4917,9 @@ fn process_document(
                         prefiltered_page_number_mask: Some(removal_mask.as_slice()),
                         precomputed_chart_regions: Some(&chart_regions),
                     },
+                    options.table_limits,
                 );
+                structured_tables_truncated = budget_hit;
                 structured_tables =
                     structured_tables_in_page_frame(&doc, user_space, &page_rotations);
             }
@@ -5045,7 +5058,7 @@ fn process_document(
 
     // Tables follow the Markdown: none when its text was judged unusable.
     let (tables, tables_truncated) = if markdown.is_some() {
-        limit_structured_tables(structured_tables, &options.table_limits)
+        (structured_tables, structured_tables_truncated)
     } else {
         (Vec::new(), false)
     };
@@ -5117,25 +5130,6 @@ fn structured_tables_in_page_frame(
             .then(a.bbox[0].total_cmp(&b.bbox[0]))
     });
     user_space
-}
-
-/// Apply [`TableLimits`] to a document's tables. Returns the kept tables and
-/// whether the document-wide cell budget dropped any.
-fn limit_structured_tables(
-    tables: Vec<tables::StructuredTable>,
-    limits: &TableLimits,
-) -> (Vec<tables::StructuredTable>, bool) {
-    let mut kept = Vec::with_capacity(tables.len());
-    let mut total = 0usize;
-    for mut table in tables {
-        let cells = tables::apply_limits(&mut table, limits);
-        if total.saturating_add(cells) > limits.max_total_cells {
-            return (kept, true);
-        }
-        total += cells;
-        kept.push(table);
-    }
-    (kept, false)
 }
 
 /// The fonts whose CMap lacked an entry for a code shown through it, with

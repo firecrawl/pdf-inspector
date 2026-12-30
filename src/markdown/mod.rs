@@ -848,7 +848,7 @@ enum TableOutputMode {
     CompleteTables,
     /// Structured grids only; no Markdown is produced. Body-font detection
     /// also anchors columns of figures on their right edge.
-    Structured,
+    Structured(crate::tables::TableLimits),
 }
 
 struct TableDetectionOutput {
@@ -859,6 +859,8 @@ struct TableDetectionOutput {
     #[cfg(feature = "ocr")]
     complete_tables: Vec<(u32, crate::tables::Table)>,
     structured_tables: Vec<crate::tables::StructuredTable>,
+    structured_cells_used: usize,
+    tables_truncated: bool,
 }
 
 impl TableDetectionOutput {
@@ -871,6 +873,8 @@ impl TableDetectionOutput {
             #[cfg(feature = "ocr")]
             complete_tables: Vec::new(),
             structured_tables: Vec::new(),
+            structured_cells_used: 0,
+            tables_truncated: false,
         }
     }
 
@@ -885,11 +889,23 @@ impl TableDetectionOutput {
     ) {
         self.pages_with_detected_tables.insert(page);
         match self.mode {
-            TableOutputMode::Structured => {
-                let structured = crate::tables::build_structured_table(table, items, page);
+            TableOutputMode::Structured(limits) => {
+                if self.tables_truncated {
+                    return;
+                }
+                let (structured, budget_hit) = crate::tables::build_structured_table(
+                    table,
+                    items,
+                    page,
+                    &limits,
+                    &mut self.structured_cells_used,
+                );
                 if !structured.is_empty() {
                     self.pages_with_tables.insert(page);
                     self.structured_tables.extend(structured);
+                }
+                if budget_hit {
+                    self.tables_truncated = true;
                 }
             }
             TableOutputMode::Markdown => {
@@ -929,6 +945,7 @@ struct MarkdownConversionOutput {
     #[cfg(feature = "ocr")]
     detected_tables: Vec<(u32, crate::tables::Table)>,
     structured_tables: Vec<crate::tables::StructuredTable>,
+    tables_truncated: bool,
 }
 
 /// Derive a side-by-side split from rect hint regions.
@@ -1489,25 +1506,28 @@ pub(crate) fn to_markdown_from_items_with_rects_and_lines(
 }
 
 /// Run the Markdown pipeline's table detection and return each table as a
-/// structured grid, in PDF user space. Detection is the Markdown pipeline's,
-/// with one addition: body-font regions also accept columns of figures that
-/// line up on their right edge.
+/// structured grid, in PDF user space, bounded by `limits`. Returns the
+/// built tables and whether `limits.max_total_cells` stopped generation
+/// early. Detection is the Markdown pipeline's, with one addition:
+/// body-font regions also accept columns of figures that line up on their
+/// right edge.
 pub(crate) fn structured_tables_from_items(
     items: Vec<TextItem>,
     options: MarkdownOptions,
     rects: &[crate::types::PdfRect],
     pdf_lines: &[crate::types::PdfLine],
     context: MarkdownDocumentContext<'_>,
-) -> Vec<crate::tables::StructuredTable> {
-    convert_items_with_rects_lines_and_table_output(
+    limits: crate::tables::TableLimits,
+) -> (Vec<crate::tables::StructuredTable>, bool) {
+    let out = convert_items_with_rects_lines_and_table_output(
         items,
         options,
         rects,
         pdf_lines,
         context,
-        TableOutputMode::Structured,
-    )
-    .structured_tables
+        TableOutputMode::Structured(limits),
+    );
+    (out.structured_tables, out.tables_truncated)
 }
 
 /// Run the ordinary Markdown table pipeline but return only structurally
@@ -1665,6 +1685,11 @@ fn convert_items_with_rects_lines_and_table_output(
     let mut page_chart_prose_orders: HashMap<u32, ChartProseOrder> = HashMap::new();
 
     for page in pages {
+        if matches!(table_output_mode, TableOutputMode::Structured(_))
+            && table_output.tables_truncated
+        {
+            break;
+        }
         let group = page_groups.get(&page).unwrap();
         let page_items: Vec<TextItem> = group.iter().map(|(_, item)| (*item).clone()).collect();
         let page_content_width = content_width(&page_items);
@@ -2175,8 +2200,9 @@ fn convert_items_with_rects_lines_and_table_output(
         // whose value columns sit close together is found by no detector
         // above; pages that already have a table keep exactly the tables the
         // Markdown shows.
-        if table_output_mode == TableOutputMode::Structured
+        if matches!(table_output_mode, TableOutputMode::Structured(_))
             && !table_output.has_tables_on_page(page)
+            && !table_output.tables_truncated
         {
             let (chart_free, chart_free_map): (Vec<TextItem>, Vec<usize>) = page_items
                 .iter()
@@ -2210,9 +2236,10 @@ fn convert_items_with_rects_lines_and_table_output(
         }
     }
 
-    if table_output_mode == TableOutputMode::Structured {
+    if matches!(table_output_mode, TableOutputMode::Structured(_)) {
         return MarkdownConversionOutput {
             structured_tables: table_output.structured_tables,
+            tables_truncated: table_output.tables_truncated,
             ..MarkdownConversionOutput::default()
         };
     }
@@ -2494,6 +2521,7 @@ fn convert_items_with_rects_lines_and_table_output(
         #[cfg(feature = "ocr")]
         detected_tables,
         structured_tables: Vec::new(),
+        tables_truncated: false,
     }
 }
 

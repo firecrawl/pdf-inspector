@@ -56,7 +56,7 @@ pub use detect_struct::detect_tables_from_struct_tree;
 pub(crate) use format::is_complete_data_table;
 pub use format::table_to_markdown;
 pub use structured::{cells_to_markdown, StructuredCell};
-pub(crate) use structured_table::{apply_limits, build_structured_table, into_page_frame};
+pub(crate) use structured_table::{build_structured_table, into_page_frame};
 pub use structured_table::{StructuredTable, TableLimits};
 
 use crate::types::TextItem;

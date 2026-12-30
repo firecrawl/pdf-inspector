@@ -213,27 +213,75 @@ fn covered_columns(rect: &Rect, bands: &[Option<(f32, f32)>]) -> Vec<usize> {
         .collect()
 }
 
-/// Build the structured grid for one detected table. `items` is the slice
-/// `table.item_indices` points into. Returns `None` for a contents table
-/// or a table cleanup empties; more than one when the grid holds stacked
-/// tables. Boxes are in PDF user space (bottom-left origin) until
+/// Leading rows that belong to the column header band.
+///
+/// Leading rows with an empty stub (column 0) are column headers (up to 6).
+/// When row 0 carries a stub label (such as "Metric" beside a spanner or
+/// group heading) and immediately following rows have an empty stub before
+/// the first body row, include those subheader rows when row 0 has empty
+/// value columns or the subheader rows carry non-figure text. Otherwise fall
+/// back to 1 header row.
+fn header_row_count(texts: &[Vec<String>]) -> usize {
+    let n_rows = texts.len();
+    if n_rows == 0 {
+        return 0;
+    }
+    let first_stub = texts.iter().position(|row| !row[0].trim().is_empty());
+    match first_stub {
+        Some(start) if (1..=6).contains(&start) && start < n_rows => start,
+        Some(0) if n_rows >= 3 => {
+            let next_stub = texts[1..]
+                .iter()
+                .position(|row| !row[0].trim().is_empty())
+                .map(|rel| rel + 1);
+            if let Some(end) = next_stub {
+                if (2..=6).contains(&end) && end < n_rows {
+                    let row0_has_empty_value_col = texts[0]
+                        .get(1..)
+                        .is_some_and(|cols| cols.iter().any(|c| c.trim().is_empty()));
+                    let subheaders_non_figure = texts[1..end].iter().all(|row| {
+                        let vals = row.get(1..).unwrap_or(&[]);
+                        vals.iter().any(|c| !c.trim().is_empty())
+                            && vals
+                                .iter()
+                                .filter(|c| !c.trim().is_empty())
+                                .all(|c| !super::detect_heuristic::is_figure_text(c))
+                    });
+                    if row0_has_empty_value_col || subheaders_non_figure {
+                        return end;
+                    }
+                }
+            }
+            1
+        }
+        _ => 1.min(n_rows),
+    }
+}
+
+/// Build the structured grid(s) for one detected table under `limits` and a
+/// shared document cell counter `cells_used`. `items` is the slice
+/// `table.item_indices` points into. Returns the built tables and whether
+/// `limits.max_total_cells` stopped output before every table was emitted.
+/// Boxes are in PDF user space (bottom-left origin) until
 /// [`into_page_frame`] moves them.
 pub(crate) fn build_structured_table(
     table: &Table,
     items: &[TextItem],
     page: u32,
-) -> Vec<StructuredTable> {
+    limits: &TableLimits,
+    cells_used: &mut usize,
+) -> (Vec<StructuredTable>, bool) {
     if table.kind == TableKind::Toc || table.cells.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let raw_boxes = raw_cell_boxes(table, items);
     let cleaned = clean_table_cells_with_sources(&table.cells);
     if cleaned.rows.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let n_cols = cleaned.rows.iter().map(Vec::len).max().unwrap_or(0);
     if n_cols == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let mut texts: Vec<Vec<String>> = cleaned
@@ -262,10 +310,6 @@ pub(crate) fn build_structured_table(
         })
         .collect();
     let mut colspans: HashMap<(usize, usize), usize> = HashMap::new();
-
-    // Body starts at the first row with a stub (column 0) label; rows above
-    // it with an empty stub are column headers.
-    let body_start = |texts: &[Vec<String>]| texts.iter().position(|row| !row[0].trim().is_empty());
 
     let bands = |texts: &[Vec<String>], boxes: &[Vec<Option<Rect>>], from: usize| {
         let mut bands: Vec<Option<(f32, f32)>> = vec![None; n_cols];
@@ -301,7 +345,13 @@ pub(crate) fn build_structured_table(
     };
     let mut used: HashSet<usize> = HashSet::new();
     for _level in 0..3 {
-        let body_bands = bands(&texts, &boxes, body_start(&texts).unwrap_or(0));
+        let header_end = header_row_count(&texts);
+        let body_from = if header_end < texts.len() {
+            header_end
+        } else {
+            0
+        };
+        let body_bands = bands(&texts, &boxes, body_from);
         let Some(stub_right) = body_bands[0].map(|(_, b1)| b1) else {
             break;
         };
@@ -391,7 +441,7 @@ pub(crate) fn build_structured_table(
     }
 
     // Header cells already in the grid that stand over several columns.
-    let header_end = body_start(&texts).unwrap_or(0);
+    let header_end = header_row_count(&texts);
     if header_end > 0 && header_end <= 6 && header_end < texts.len() {
         let body_bands = bands(&texts, &boxes, header_end);
         for row in 0..header_end {
@@ -444,49 +494,74 @@ pub(crate) fn build_structured_table(
             }
         }
     }
+    let max_cells = limits.max_cells.max(1);
+    let max_cols = limits.max_cols.max(1).min(max_cells);
+    let kept_cols = n_cols.min(max_cols);
+    let by_cells = max_cells / kept_cols.max(1);
+    let max_rows = limits.max_rows.max(1).min(by_cells.max(1));
+
     let mut tables = Vec::new();
+    let mut budget_hit = false;
     for (i, &from) in starts.iter().enumerate() {
         let to = starts.get(i + 1).copied().unwrap_or(texts.len());
+        let raw_rows = to.saturating_sub(from);
+        if raw_rows == 0 {
+            continue;
+        }
+        let kept_rows = raw_rows.min(max_rows);
+        let needed = kept_rows.saturating_mul(kept_cols);
+        if cells_used.saturating_add(needed) > limits.max_total_cells {
+            budget_hit = true;
+            break;
+        }
+        let header_rows = header_row_count(&texts[from..to]).min(kept_rows);
         let spans: HashMap<(usize, usize), usize> = colspans
             .iter()
-            .filter(|(&(r, _), _)| r >= from && r < to)
+            .filter(|(&(r, _), _)| r >= from && r < from + kept_rows)
             .map(|(&(r, c), &span)| ((r - from, c), span))
             .collect();
+        let row_truncated = raw_rows > kept_rows;
+        let col_truncated = n_cols > kept_cols;
         if let Some(table) = emit_grid(
-            texts[from..to].to_vec(),
-            &boxes[from..to],
+            &texts[from..from + kept_rows],
+            &boxes[from..from + kept_rows],
             &spans,
-            n_cols,
+            kept_cols,
+            header_rows,
             page,
+            limits.max_span.max(1),
+            row_truncated || col_truncated,
         ) {
+            *cells_used = cells_used.saturating_add(table.n_rows.saturating_mul(table.n_cols));
             tables.push(table);
         }
     }
-    tables
+    (tables, budget_hit)
 }
 
-/// Turn a grid of texts, boxes and column spans into a [`StructuredTable`].
+/// Turn a bounded grid of texts, boxes and column spans into a
+/// [`StructuredTable`].
+#[allow(clippy::too_many_arguments)]
 fn emit_grid(
-    mut texts: Vec<Vec<String>>,
+    texts: &[Vec<String>],
     boxes: &[Vec<Option<Rect>>],
     colspans: &HashMap<(usize, usize), usize>,
     n_cols: usize,
+    header_rows: usize,
     page: u32,
+    max_span: usize,
+    mut truncated: bool,
 ) -> Option<StructuredTable> {
     let n_rows = texts.len();
-    if n_rows == 0 {
+    if n_rows == 0 || n_cols == 0 {
         return None;
     }
-    let header_rows = match texts.iter().position(|row| !row[0].trim().is_empty()) {
-        Some(start) if (1..=6).contains(&start) && start < n_rows => start,
-        _ => 1.min(n_rows),
-    };
 
     // Row and column bands give empty cells a box.
     let mut row_bands: Vec<Option<(f32, f32)>> = vec![None; n_rows];
     let mut col_bands: Vec<Option<(f32, f32)>> = vec![None; n_cols];
     for (row, row_boxes) in boxes.iter().enumerate() {
-        for (col, rect) in row_boxes.iter().enumerate() {
+        for (col, rect) in row_boxes.iter().take(n_cols).enumerate() {
             let Some(rect) = rect else { continue };
             row_bands[row] = Some(match row_bands[row] {
                 Some((a, b)) => (a.min(rect[1]), b.max(rect[3])),
@@ -501,7 +576,7 @@ fn emit_grid(
         }
     }
 
-    let mut cells = Vec::new();
+    let mut cells = Vec::with_capacity(n_rows.saturating_mul(n_cols));
     let mut missing_box: Vec<usize> = Vec::new();
     let mut table_box: Option<Rect> = None;
     let mut covered: HashSet<(usize, usize)> = HashSet::new();
@@ -510,7 +585,11 @@ fn emit_grid(
             if covered.contains(&(row, col)) {
                 continue;
             }
-            let colspan = colspans.get(&(row, col)).copied().unwrap_or(1);
+            let raw_colspan = colspans.get(&(row, col)).copied().unwrap_or(1).max(1);
+            let colspan = raw_colspan.min(max_span).min(n_cols - col).max(1);
+            if colspan != raw_colspan {
+                truncated = true;
+            }
             for c in col..col + colspan {
                 covered.insert((row, c));
             }
@@ -530,7 +609,7 @@ fn emit_grid(
                 rowspan: 1,
                 colspan,
                 is_header: row < header_rows,
-                text: std::mem::take(&mut texts[row][col]),
+                text: texts[row][col].clone(),
                 page_pt_bbox: rect.unwrap_or([0.0; 4]),
             });
         }
@@ -547,42 +626,8 @@ fn emit_grid(
         n_cols,
         header_rows,
         cells,
-        truncated: false,
+        truncated,
     })
-}
-
-/// Apply per-table [`TableLimits`]. Returns the table's grid positions
-/// after truncation.
-pub(crate) fn apply_limits(table: &mut StructuredTable, limits: &TableLimits) -> usize {
-    let max_cols = limits.max_cols.max(1);
-    let max_span = limits.max_span.max(1);
-    let mut truncated = false;
-    if table.n_cols > max_cols {
-        table.n_cols = max_cols;
-        truncated = true;
-    }
-    let by_cells = limits.max_cells.max(1) / table.n_cols.max(1);
-    let max_rows = limits.max_rows.max(1).min(by_cells.max(1));
-    if table.n_rows > max_rows {
-        table.n_rows = max_rows;
-        truncated = true;
-    }
-    let (n_rows, n_cols) = (table.n_rows, table.n_cols);
-    table
-        .cells
-        .retain(|cell| cell.row < n_rows && cell.col < n_cols);
-    for cell in &mut table.cells {
-        let rowspan = cell.rowspan.clamp(1, max_span).min(n_rows - cell.row);
-        let colspan = cell.colspan.clamp(1, max_span).min(n_cols - cell.col);
-        if rowspan != cell.rowspan || colspan != cell.colspan {
-            truncated = true;
-        }
-        cell.rowspan = rowspan;
-        cell.colspan = colspan;
-    }
-    table.header_rows = table.header_rows.min(n_rows);
-    table.truncated |= truncated;
-    n_rows * n_cols
 }
 
 /// Map every box of a table (its bbox and each cell's) through `frame`, which
@@ -598,68 +643,219 @@ pub(crate) fn into_page_frame(table: &mut StructuredTable, frame: impl Fn(Rect) 
 mod tests {
     use super::*;
 
-    fn cell(row: usize, col: usize, rowspan: usize, colspan: usize) -> StructuredCell {
-        StructuredCell {
-            row,
-            col,
-            rowspan,
-            colspan,
-            is_header: row == 0,
-            text: format!("{row},{col}"),
-            page_pt_bbox: [0.0; 4],
-        }
-    }
-
-    fn table(n_rows: usize, n_cols: usize, cells: Vec<StructuredCell>) -> StructuredTable {
-        StructuredTable {
+    fn item(text: &str, x: f32, y: f32, width: f32) -> TextItem {
+        TextItem {
+            text: text.to_string(),
+            x,
+            y,
+            width,
+            height: 10.0,
+            font: "Helvetica".to_string(),
+            font_tag: String::new(),
+            font_size: 10.0,
             page: 1,
-            bbox: [0.0; 4],
-            n_rows,
-            n_cols,
-            header_rows: 2,
-            cells,
-            truncated: false,
+            is_bold: false,
+            is_italic: false,
+            font_weight: None,
+            bold_source: None,
+            fixed_pitch: None,
+            fill_color: None,
+            stroke_color: None,
+            render_mode: None,
+            is_underline: false,
+            is_strikeout: false,
+            layout_strikeout: false,
+            rotation: 0.0,
+            advance_known: true,
+            item_type: crate::types::ItemType::Text,
+            mcid: None,
+            baseline_shift: 0.0,
+            legacy_symbol_rewrite: false,
         }
     }
 
     #[test]
-    fn limits_clip_spans_and_drop_cells_outside_the_grid() {
-        let mut t = table(
-            10,
-            10,
-            vec![
-                cell(0, 0, 1, 10),
-                cell(1, 0, 9, 1),
-                cell(1, 1, 1, 1),
-                cell(9, 9, 1, 1),
-            ],
-        );
+    fn limits_clip_grid_and_spans_during_construction() {
+        let texts: Vec<Vec<String>> = (0..10)
+            .map(|r| (0..10).map(|c| format!("{r},{c}")).collect())
+            .collect();
+        let boxes: Vec<Vec<Option<Rect>>> = (0..10)
+            .map(|r| {
+                (0..10)
+                    .map(|c| {
+                        let x = c as f32 * 20.0;
+                        let y = 200.0 - r as f32 * 12.0;
+                        Some([x, y, x + 15.0, y + 10.0])
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut colspans = HashMap::new();
+        colspans.insert((0, 0), 10);
+
         let limits = TableLimits {
             max_rows: 4,
             max_cols: 5,
             max_span: 3,
             ..TableLimits::default()
         };
-        let cells = apply_limits(&mut t, &limits);
+        let t = emit_grid(
+            &texts[..4],
+            &boxes[..4],
+            &colspans,
+            5,
+            2,
+            1,
+            limits.max_span,
+            true,
+        )
+        .expect("table");
         assert!(t.truncated);
-        assert_eq!((t.n_rows, t.n_cols, cells), (4, 5, 20));
-        assert_eq!(t.cells.len(), 3);
+        assert_eq!((t.n_rows, t.n_cols), (4, 5));
         assert_eq!(t.cells[0].colspan, 3);
-        assert_eq!(t.cells[1].rowspan, 3);
         assert_eq!(t.header_rows, 2);
+        assert!(t
+            .cells
+            .iter()
+            .all(|c| c.row + c.rowspan <= t.n_rows && c.col + c.colspan <= t.n_cols));
     }
 
     #[test]
     fn limits_leave_a_small_table_alone() {
-        let mut t = table(
-            2,
-            2,
-            vec![cell(0, 0, 1, 2), cell(1, 0, 1, 1), cell(1, 1, 1, 1)],
-        );
-        assert_eq!(apply_limits(&mut t, &TableLimits::default()), 4);
+        let texts = vec![
+            vec!["0,0".to_string(), String::new()],
+            vec!["1,0".to_string(), "1,1".to_string()],
+        ];
+        let boxes = vec![
+            vec![Some([0.0, 100.0, 40.0, 110.0]), None],
+            vec![
+                Some([0.0, 88.0, 18.0, 98.0]),
+                Some([22.0, 88.0, 40.0, 98.0]),
+            ],
+        ];
+        let mut colspans = HashMap::new();
+        colspans.insert((0, 0), 2);
+        let t = emit_grid(&texts, &boxes, &colspans, 2, 1, 1, 256, false).expect("table");
         assert!(!t.truncated);
         assert_eq!(t.cells[0].colspan, 2);
         assert_eq!(t.text_rows(), [["0,0", ""], ["1,0", "1,1"]]);
         assert_eq!(t.cell_at(0, 1).map(|c| c.col), Some(0));
+    }
+
+    #[test]
+    fn multi_row_header_with_stub_label_recovers_spanner_and_header_rows() {
+        let items = vec![
+            item("Metric", 50.0, 700.0, 35.0),
+            item("Year Ended December 31,", 210.0, 700.0, 175.0),
+            item("2018", 220.0, 685.0, 28.0),
+            item("2017", 285.0, 685.0, 28.0),
+            item("2016", 350.0, 685.0, 28.0),
+            item("Revenue", 50.0, 665.0, 45.0),
+            item("12,401", 215.0, 665.0, 33.0),
+            item("11,082", 280.0, 665.0, 33.0),
+            item("9,735", 350.0, 665.0, 28.0),
+            item("Cost", 50.0, 650.0, 25.0),
+            item("7,215", 220.0, 650.0, 28.0),
+            item("6,630", 285.0, 650.0, 28.0),
+            item("5,904", 350.0, 650.0, 28.0),
+        ];
+        let table = Table::new(
+            vec![50.0, 215.0, 280.0, 350.0],
+            vec![700.0, 685.0, 665.0, 650.0],
+            vec![
+                vec![
+                    "Metric".into(),
+                    "Year Ended December 31,".into(),
+                    String::new(),
+                    String::new(),
+                ],
+                vec![String::new(), "2018".into(), "2017".into(), "2016".into()],
+                vec![
+                    "Revenue".into(),
+                    "12,401".into(),
+                    "11,082".into(),
+                    "9,735".into(),
+                ],
+                vec![
+                    "Cost".into(),
+                    "7,215".into(),
+                    "6,630".into(),
+                    "5,904".into(),
+                ],
+            ],
+            (0..items.len()).collect(),
+        );
+        let mut used = 0;
+        let (built, budget_hit) =
+            build_structured_table(&table, &items, 1, &TableLimits::default(), &mut used);
+        assert!(!budget_hit);
+        assert_eq!(built.len(), 1);
+        let grid = &built[0];
+        assert_eq!(grid.header_rows, 2);
+        let spanner = grid
+            .cells
+            .iter()
+            .find(|c| c.text == "Year Ended December 31,")
+            .expect("spanner");
+        assert_eq!((spanner.row, spanner.col, spanner.colspan), (0, 1, 3));
+        assert!(spanner.is_header);
+        assert!(grid
+            .cell_at(1, 1)
+            .is_some_and(|c| c.is_header && c.text == "2018"));
+        assert!(grid
+            .cell_at(2, 0)
+            .is_some_and(|c| !c.is_header && c.text == "Revenue"));
+    }
+
+    #[test]
+    fn header_row_count_keeps_data_row_with_empty_stub_as_body() {
+        let texts = vec![
+            vec!["Item".into(), "Q1".into(), "Q2".into()],
+            vec![String::new(), "$ 100".into(), "$ 200".into()],
+            vec!["Total".into(), "$ 100".into(), "$ 200".into()],
+        ];
+        assert_eq!(header_row_count(&texts), 1);
+
+        let units = vec![
+            vec!["Account".into(), "Q1".into(), "Q2".into()],
+            vec![String::new(), "($M)".into(), "($M)".into()],
+            vec!["Revenue".into(), "100".into(), "120".into()],
+        ];
+        assert_eq!(header_row_count(&units), 2);
+    }
+
+    #[test]
+    fn max_cells_smaller_than_max_cols_still_bounds_grid() {
+        let items = vec![
+            item("A", 10.0, 100.0, 10.0),
+            item("B", 30.0, 100.0, 10.0),
+            item("C", 50.0, 100.0, 10.0),
+            item("D", 70.0, 100.0, 10.0),
+            item("1", 10.0, 88.0, 10.0),
+            item("2", 30.0, 88.0, 10.0),
+            item("3", 50.0, 88.0, 10.0),
+            item("4", 70.0, 88.0, 10.0),
+        ];
+        let table = Table::new(
+            vec![10.0, 30.0, 50.0, 70.0],
+            vec![100.0, 88.0],
+            vec![
+                vec!["A".into(), "B".into(), "C".into(), "D".into()],
+                vec!["1".into(), "2".into(), "3".into(), "4".into()],
+            ],
+            (0..items.len()).collect(),
+        );
+        let limits = TableLimits {
+            max_cells: 3,
+            max_cols: 256,
+            ..TableLimits::default()
+        };
+        let mut used = 0;
+        let (built, budget_hit) = build_structured_table(&table, &items, 1, &limits, &mut used);
+        assert!(!budget_hit);
+        assert_eq!(built.len(), 1);
+        assert!(built[0].truncated);
+        assert!(built[0].n_rows * built[0].n_cols <= 3);
+        assert_eq!((built[0].n_rows, built[0].n_cols, used), (1, 3, 3));
     }
 }

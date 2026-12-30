@@ -7,7 +7,7 @@
 //! awareness, and emits a markdown pipe-table.
 //!
 //! No real HTML parser is needed — the token grammar is restricted (see
-//! [`parse_structure`]), so a small state machine is enough.
+//! [`parse_structure_with_limits`]), so a small state machine is enough.
 //!
 //! Cell text is supplied separately by the caller (typically by overlap-
 //! testing PDF text items against each cell's page-PDF-pt bbox).
@@ -64,18 +64,11 @@ pub(crate) struct CellSlot {
 /// rowspan/colspan attributes are honoured and prior-row rowspans push
 /// later-row cells to the right.
 ///
-/// The grid is bounded by the default [`TableLimits`]: see
-/// [`parse_structure_with_limits`].
-pub(crate) fn parse_structure(tokens: &[String]) -> Vec<CellSlot> {
-    parse_structure_with_limits(tokens, &TableLimits::default()).0
-}
-
-/// [`parse_structure`] under explicit bounds. Spans are clipped to
-/// `max_span` and to the row and column bounds; parsing stops at the first
-/// cell that would take the grid past `max_rows`, `max_cols` or `max_cells`
-/// (rows x columns). Cells of a table nested inside a cell are skipped:
-/// their bboxes would otherwise be paired with outer cells. Returns the
-/// slots and whether any bound cut the grid.
+/// Spans are clipped to `max_span` and to the row and column bounds; parsing
+/// stops at the first cell that would take the grid past `max_rows`,
+/// `max_cols` or `max_cells` (rows x columns). Cells of a table nested inside
+/// a cell are skipped: their bboxes would otherwise be paired with outer
+/// cells. Returns the slots and whether any bound cut the grid.
 pub(crate) fn parse_structure_with_limits(
     tokens: &[String],
     limits: &TableLimits,
@@ -539,6 +532,10 @@ pub fn cells_to_markdown(cells: &[StructuredCell]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_structure(tokens: &[String]) -> Vec<CellSlot> {
+        parse_structure_with_limits(tokens, &TableLimits::default()).0
+    }
 
     fn toks(tokens: &[&str]) -> Vec<String> {
         tokens.iter().map(|t| t.to_string()).collect()

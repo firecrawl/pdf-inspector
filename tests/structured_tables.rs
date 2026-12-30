@@ -5,22 +5,39 @@ use pdf_inspector::{
     TableLimits,
 };
 
-/// A one-page PDF with Helvetica as `/F1` and `content` as its stream.
-fn pdf_with_content(content: &str) -> Vec<u8> {
+/// A PDF with Helvetica as `/F1` and one page per stream in `pages`.
+fn pdf_with_pages(pages: &[&str]) -> Vec<u8> {
     let mut pdf = b"%PDF-1.4
 "
     .to_vec();
     let mut offsets = Vec::new();
-    let objects = [
+    let font_obj = 3 + pages.len() * 2;
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 3 + i * 2))
+        .collect();
+    let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
-        format!("<< /Length {} >>
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            pages.len()
+        ),
+    ];
+    for (i, content) in pages.iter().enumerate() {
+        let content_obj = 4 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font_obj} 0 R >> >> /Contents {content_obj} 0 R >>"
+        ));
+        objects.push(format!(
+            "<< /Length {} >>
 stream
 {}
-endstream", content.len(), content),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-    ];
+endstream",
+            content.len(),
+            content
+        ));
+    }
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
     for (i, body) in objects.iter().enumerate() {
         offsets.push(pdf.len());
         pdf.extend_from_slice(
@@ -70,6 +87,11 @@ startxref
     pdf
 }
 
+/// A one-page PDF with Helvetica as `/F1` and `content` as its stream.
+fn pdf_with_content(content: &str) -> Vec<u8> {
+    pdf_with_pages(&[content])
+}
+
 /// Helvetica advance of `text` at `size` for the characters these
 /// tables use.
 fn helvetica_width(text: &str, size: f32) -> f32 {
@@ -99,7 +121,7 @@ fn show_right(right: f32, y: f32, text: &str) -> String {
 /// A financial table with a spanner header: an intro sentence,
 /// a phrase centred over three year columns, the years, and four rows of
 /// right-aligned amounts beside a label column.
-fn spanner_header_pdf() -> Vec<u8> {
+fn spanner_header_stream() -> String {
     let rights = [283.0, 342.0, 396.0];
     let mut content = String::new();
     content.push_str(
@@ -123,7 +145,11 @@ fn spanner_header_pdf() -> Vec<u8> {
             content.push_str(&show_right(*right, y, value));
         }
     }
-    pdf_with_content(&content)
+    content
+}
+
+fn spanner_header_pdf() -> Vec<u8> {
+    pdf_with_content(&spanner_header_stream())
 }
 
 /// A long, plainly ruled-free table: a label column and five value columns
@@ -269,16 +295,40 @@ fn table_limits_truncate_rows_and_columns() {
 
 #[test]
 fn document_cell_budget_drops_later_tables() {
-    let pdf = spanner_header_pdf();
-    let limits = TableLimits {
+    let stream = spanner_header_stream();
+    let two_page_pdf = pdf_with_pages(&[&stream, &stream]);
+
+    // Both 6x4 tables fit under default limits.
+    let full = extract_tables_mem(&two_page_pdf).expect("processes");
+    assert_eq!(full.tables.len(), 2);
+    assert!(!full.tables_truncated);
+
+    // Budget for one 24-cell table keeps page 1 and drops page 2.
+    let keep_first = TableLimits {
+        max_total_cells: 30,
+        ..TableLimits::default()
+    };
+    let partial = process_pdf_mem_with_options(
+        &two_page_pdf,
+        PdfOptions::new().tables(true).table_limits(keep_first),
+    )
+    .expect("processes");
+    assert_eq!(partial.tables.len(), 1);
+    assert_eq!(partial.tables[0].page, 1);
+    assert!(partial.tables_truncated);
+
+    // Budget smaller than even the first table drops all tables.
+    let too_small = TableLimits {
         max_total_cells: 10,
         ..TableLimits::default()
     };
-    let result =
-        process_pdf_mem_with_options(&pdf, PdfOptions::new().tables(true).table_limits(limits))
-            .expect("processes");
-    assert!(result.tables.is_empty());
-    assert!(result.tables_truncated);
+    let empty = process_pdf_mem_with_options(
+        &two_page_pdf,
+        PdfOptions::new().tables(true).table_limits(too_small),
+    )
+    .expect("processes");
+    assert!(empty.tables.is_empty());
+    assert!(empty.tables_truncated);
 }
 
 #[test]

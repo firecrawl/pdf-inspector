@@ -847,15 +847,17 @@ fn find_table_regions(items: &[(usize, &TextItem)]) -> Vec<(f32, f32)> {
 /// brackets and dashes amounts are printed with, or a lone dash for nil.
 pub(crate) fn is_figure_text(text: &str) -> bool {
     let text = text.trim();
-    let is_nil = matches!(text, "-" | "\u{2013}" | "\u{2014}");
+    let is_nil = matches!(text, "-" | "\u{2012}" | "\u{2013}" | "\u{2014}");
     is_nil
-        || (text.chars().any(|c| c.is_ascii_digit())
+        || (text.chars().any(|c| c.is_numeric())
             && text.chars().all(|c| {
-                c.is_ascii_digit()
+                c.is_numeric()
                     || c.is_whitespace()
                     || matches!(
                         c,
                         ',' | '.'
+                            | '\u{066B}'
+                            | '\u{066C}'
                             | '$'
                             | '\u{20AC}'
                             | '\u{00A3}'
@@ -864,6 +866,7 @@ pub(crate) fn is_figure_text(text: &str) -> bool {
                             | '('
                             | ')'
                             | '-'
+                            | '\u{2012}'
                             | '\u{2013}'
                             | '\u{2014}'
                             | '+'
@@ -4145,5 +4148,19 @@ mod tests {
             vec!["Section D".into(), "TBD".into()],
         ];
         assert!(!is_page_number_toc(&cells));
+    }
+
+    #[test]
+    fn figure_text_accepts_ascii_and_unicode_numeric_amounts() {
+        assert!(is_figure_text("$ 12,401.50"));
+        assert!(is_figure_text("(3,118)"));
+        assert!(is_figure_text("-"));
+        assert!(is_figure_text("\u{2012}"));
+        assert!(is_figure_text(
+            "\u{0661}\u{066C}\u{0662}\u{0663}\u{0664}\u{066B}\u{0665}"
+        ));
+        assert!(is_figure_text("\u{06F4}\u{06F2}%"));
+        assert!(!is_figure_text("Revenue"));
+        assert!(!is_figure_text("Q1 2025"));
     }
 }
