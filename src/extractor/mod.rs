@@ -2,7 +2,7 @@
 //!
 //! This module extracts text with position information for structure detection.
 
-mod base14;
+pub(crate) mod base14;
 mod clip_boundaries;
 pub(crate) mod content_decode;
 pub(crate) mod content_stream;
@@ -1175,7 +1175,7 @@ fn sort_along_x_keeping_marks(group: &mut [&TextItem]) {
 }
 
 fn is_standalone_bullet_text(text: &str) -> bool {
-    matches!(text.trim(), "•" | "○" | "●" | "◦")
+    matches!(text.trim(), "•" | "▪" | "⭘" | "○" | "●" | "◦")
 }
 
 fn first_text_char(text: &str) -> Option<char> {

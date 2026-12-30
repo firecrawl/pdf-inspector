@@ -32,7 +32,7 @@ const CHART_SEPARATOR_PAD: f32 = 8.0;
 
 fn is_chart_adjacent_label(item: &TextItem, region: (f32, f32, f32, f32)) -> bool {
     let text = item.text.trim();
-    let is_bare_bullet = matches!(text, "•" | "●" | "○" | "◦" | "-" | "*");
+    let is_bare_bullet = matches!(text, "•" | "▪" | "⭘" | "●" | "○" | "◦" | "-" | "*");
     if text.is_empty() || is_list_item(text) || is_bare_bullet {
         return false;
     }

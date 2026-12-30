@@ -64,7 +64,9 @@ pub(crate) fn is_caption_line(text: &str) -> bool {
     false
 }
 
-/// Check if text starts with an unambiguous bullet marker (●, •, ○, ◦).
+/// Check if text starts with an unambiguous bullet marker (●, •, ○, ◦,
+/// and the Wingdings ▪ and ⭘ Word's bullet library draws, which read as •
+/// while a symbol font's codes were read as Latin-1).
 ///
 /// Narrower than [`is_list_item`]: it excludes numbered/lettered patterns
 /// like `1.` or `a)`, which legitimately appear as section headings in many
@@ -73,6 +75,8 @@ pub(crate) fn is_caption_line(text: &str) -> bool {
 pub(crate) fn starts_with_bullet_marker(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("• ")
+        || trimmed.starts_with("▪ ")
+        || trimmed.starts_with("⭘ ")
         || trimmed.starts_with("● ")
         || trimmed.starts_with("○ ")
         || trimmed.starts_with("◦ ")
@@ -86,6 +90,8 @@ pub(crate) fn is_list_item(text: &str) -> bool {
 
     // Bullet patterns
     if trimmed.starts_with("• ")
+        || trimmed.starts_with("▪ ")
+        || trimmed.starts_with("⭘ ")
         || trimmed.starts_with("- ")
         || trimmed.starts_with("* ")
         || trimmed.starts_with("○ ")
@@ -127,7 +133,7 @@ pub(crate) fn format_list_item(text: &str) -> String {
 
     // Convert various bullet styles to markdown
     // Note: bullet characters like • are multi-byte in UTF-8, use char indices
-    for bullet in &['•', '○', '●', '◦'] {
+    for bullet in &['•', '▪', '⭘', '○', '●', '◦'] {
         if let Some(rest) = trimmed.strip_prefix(*bullet) {
             return format!("- {}", rest.trim_start());
         }

@@ -4602,13 +4602,101 @@ pub fn glyph_to_char(name: &str) -> Option<char> {
 /// list itself lacks (`ft`, `st`, …) are their letters. `None` when any part
 /// is unknown, so a name that cannot be read stays unread rather than
 /// half-read.
+///
+/// A `uni` group in the private block U+F000..=U+F0FF reads as the byte it
+/// stands for in a Windows symbol font (`uniF041` is `A`), by that font's
+/// (3,0) cmap convention.
 pub fn glyph_name_to_string(name: &str) -> Option<String> {
+    glyph_name_text(name, PrivateCodes::Byte)
+}
+
+/// [`glyph_name_to_string`] for a glyph of a given font, where a `uni`
+/// group in the private block U+F000..=U+F0FF, `uniF0XX`, is the font's own
+/// code XX, as a Windows symbol font's (3,0) cmap places it.
+///
+/// In a font whose symbol repertoire is known (`symbol_font`: Symbol,
+/// ZapfDingbats, Wingdings) such a group keeps its private code point, for
+/// that repertoire to read (`extractor::fonts::clean_symbol_pua`): the byte
+/// XX means a different character in each. That holds for every group of a
+/// name and every component, so `uniF041F042` and `uniF0B7_uniF0A7` read
+/// through the font's repertoire as `uniF041` does. Below 0x20, where these
+/// fonts draw no glyph, a group reads as the byte, as before.
+///
+/// Any other font's groups read as the byte XX, except where that byte is
+/// DEL or a C1 control: see [`private_code_as_byte`].
+pub(crate) fn glyph_name_to_font_string(name: &str, symbol_font: bool) -> Option<String> {
+    let codes = if symbol_font {
+        PrivateCodes::Symbol
+    } else {
+        PrivateCodes::Other
+    };
+    glyph_name_text(name, codes)
+}
+
+/// U+F0XX, a code of a font with no known symbol repertoire, as the byte XX
+/// it stands for: `A` for U+F041. Where that byte is DEL (0x7F) or a C1
+/// control (0x80..=0x9F) the private code point stays, so that the font's
+/// code reaches `extractor::fonts::clean_symbol_pua`, which reads it as
+/// Windows-1252 or keeps it. As a byte it would be a control character,
+/// which the Windows-1252 pass run for some fonts lifts only in part (not
+/// DEL, nor the five codes that code page leaves unassigned) and which is
+/// not run at all for a Type0 font or a font whose name says `symbol` or
+/// `math`. Any other character is returned unchanged.
+pub(crate) fn private_code_as_byte(ch: char) -> char {
+    char::from_u32(read_private_code(ch as u32, PrivateCodes::Other)).unwrap_or(ch)
+}
+
+/// Whether `ch`, a character a glyph name spells for a font, is that
+/// font's own code kept as a private code point by
+/// [`glyph_name_to_font_string`], rather than a private character the
+/// name itself spells.
+pub(crate) fn is_font_code(ch: char, symbol_font: bool) -> bool {
+    match ch as u32 {
+        0xF000..=0xF0FF if symbol_font => true,
+        code @ 0xF000..=0xF0FF => read_private_code(code, PrivateCodes::Other) == code,
+        _ => false,
+    }
+}
+
+/// How a `uni` group in the private block U+F000..=U+F0FF reads.
+#[derive(Clone, Copy)]
+enum PrivateCodes {
+    /// As the byte it stands for: [`glyph_name_to_string`].
+    Byte,
+    /// From U+F020 up, as itself, for a known symbol repertoire to read.
+    Symbol,
+    /// As the byte, but for DEL and C1 controls ([`private_code_as_byte`]).
+    Other,
+}
+
+/// The code point `code` reads as under `codes`; `code` itself outside the
+/// private block.
+fn read_private_code(code: u32, codes: PrivateCodes) -> u32 {
+    let Some(byte) = code.checked_sub(0xF000).filter(|byte| *byte <= 0xFF) else {
+        return code;
+    };
+    let keep = match codes {
+        PrivateCodes::Byte => false,
+        PrivateCodes::Symbol => byte >= 0x20,
+        PrivateCodes::Other => (0x7F..=0x9F).contains(&byte),
+    };
+    if keep {
+        code
+    } else {
+        byte
+    }
+}
+
+fn glyph_name_text(name: &str, codes: PrivateCodes) -> Option<String> {
     let base = name.split('.').next().filter(|base| !base.is_empty())?;
     // Components first: `f_i` is the letters f and i even where the list
     // also knows the joined name as a ligature code point. Every component
     // must read, or the name does not.
     if base.contains('_') {
-        return base.split('_').map(glyph_name_to_string).collect();
+        return base
+            .split('_')
+            .map(|component| glyph_name_text(component, codes))
+            .collect();
     }
     if let Some(&ch) = GLYPH_TO_UNICODE.get(base) {
         return Some(ch.to_string());
@@ -4624,13 +4712,7 @@ pub fn glyph_name_to_string(name: &str) -> Option<String> {
             .chunks(4)
             .map(|group| {
                 let code = u32::from_str_radix(std::str::from_utf8(group).ok()?, 16).ok()?;
-                // Windows Symbol convention: uniF0XX stands for code XX.
-                let code = if (0xF000..=0xF0FF).contains(&code) {
-                    code - 0xF000
-                } else {
-                    code
-                };
-                char::from_u32(code)
+                char::from_u32(read_private_code(code, codes))
             })
             .collect();
     }
@@ -4727,5 +4809,82 @@ mod tests {
         // Assorted non-ASCII bytes right after the "uni" prefix.
         assert_eq!(glyph_to_char("uni\u{FFFD}bc"), None);
         assert_eq!(glyph_to_char("uni\u{00e9}00"), None);
+    }
+
+    #[test]
+    fn a_symbol_fonts_unif0xx_name_keeps_its_private_code() {
+        let symbol = |name| glyph_name_to_font_string(name, true);
+        assert_eq!(symbol("uniF0B3").as_deref(), Some("\u{F0B3}"));
+        assert_eq!(symbol("uniF020").as_deref(), Some("\u{F020}"));
+        assert_eq!(symbol("uniF0b3").as_deref(), Some("\u{F0B3}"));
+        assert_eq!(symbol("uniF0B3.alt").as_deref(), Some("\u{F0B3}"));
+        // Every group of a name and every component keep theirs as well.
+        assert_eq!(symbol("uniF041F042").as_deref(), Some("\u{F041}\u{F042}"));
+        assert_eq!(
+            symbol("uniF0B7_uniF0A7").as_deref(),
+            Some("\u{F0B7}\u{F0A7}")
+        );
+        assert_eq!(symbol("uni0041F0B3").as_deref(), Some("A\u{F0B3}"));
+        // Below 0x20 these fonts draw no glyph: such a name reads as before.
+        assert_eq!(symbol("uniF009"), glyph_name_to_string("uniF009"));
+        // Names outside the block, and malformed ones, read as anywhere else.
+        for name in [
+            "uniF100",
+            "uniEFFF",
+            "uni00B3",
+            "uniF0B",
+            "F0B3",
+            "uniF0G3",
+            "uniF0B3_zzz",
+            "greaterequal",
+            "uni2265",
+        ] {
+            assert_eq!(symbol(name), glyph_name_to_string(name), "{name}");
+        }
+        assert_eq!(symbol("greaterequal").as_deref(), Some("\u{2265}"));
+        assert!(is_font_code('\u{F041}', true));
+        assert!(is_font_code('\u{F0FF}', true));
+        assert!(!is_font_code('\u{F100}', true));
+        assert!(!is_font_code('\u{E000}', true));
+    }
+
+    #[test]
+    fn another_fonts_unif0xx_name_reads_as_its_byte_but_never_as_a_control() {
+        let other = |name| glyph_name_to_font_string(name, false);
+        for name in [
+            "uniF0B3",
+            "uniF020",
+            "uniF0A0",
+            "uniF0FF",
+            "uniF041F042",
+            "uniF0B7_uniF0A7",
+            "uniF009",
+            "uni2265",
+        ] {
+            assert_eq!(other(name), glyph_name_to_string(name), "{name}");
+        }
+        assert_eq!(other("uniF0B3").as_deref(), Some("\u{B3}"));
+        // DEL and the C1 controls keep the font's code, in a name of one
+        // group, of several, or of components ...
+        assert_eq!(other("uniF07F").as_deref(), Some("\u{F07F}"));
+        assert_eq!(other("uniF080").as_deref(), Some("\u{F080}"));
+        assert_eq!(other("uniF09F").as_deref(), Some("\u{F09F}"));
+        assert_eq!(other("uniF041F085").as_deref(), Some("A\u{F085}"));
+        assert_eq!(other("uniF081_uniF041").as_deref(), Some("\u{F081}A"));
+        // ... while the public reading stays the byte.
+        assert_eq!(glyph_name_to_string("uniF085").as_deref(), Some("\u{85}"));
+
+        assert_eq!(private_code_as_byte('\u{F041}'), 'A');
+        assert_eq!(private_code_as_byte('\u{F07E}'), '~');
+        assert_eq!(private_code_as_byte('\u{F07F}'), '\u{F07F}');
+        assert_eq!(private_code_as_byte('\u{F09F}'), '\u{F09F}');
+        assert_eq!(private_code_as_byte('\u{F0A0}'), '\u{A0}');
+        assert_eq!(private_code_as_byte('\u{F100}'), '\u{F100}');
+        assert_eq!(private_code_as_byte('A'), 'A');
+        assert!(is_font_code('\u{F07F}', false));
+        assert!(is_font_code('\u{F09F}', false));
+        assert!(!is_font_code('\u{F041}', false));
+        assert!(!is_font_code('\u{F0A0}', false));
+        assert!(!is_font_code('\u{E000}', false));
     }
 }

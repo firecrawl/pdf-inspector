@@ -50,29 +50,112 @@ pub(crate) fn builtin_symbol_encoding(base_font: &str) -> Option<crate::types::B
 
 /// Code → Unicode through the built-in encoding of Symbol or ZapfDingbats.
 pub(crate) fn symbol_encoding_char(encoding: crate::types::BaseEncoding, code: u8) -> Option<char> {
-    let enc: &[(u8, char)] = match encoding {
-        crate::types::BaseEncoding::Symbol => SYMBOL_ENCODING,
-        crate::types::BaseEncoding::ZapfDingbats => ZAPFDINGBATS_ENCODING,
+    let family = match encoding {
+        crate::types::BaseEncoding::Symbol => SymbolFamily::Symbol,
+        crate::types::BaseEncoding::ZapfDingbats => SymbolFamily::ZapfDingbats,
         _ => return None,
+    };
+    symbol_family_char(family, code)
+}
+
+/// A font family whose codes are positions in a symbol repertoire rather
+/// than text, and whose Windows (3,0) cmap therefore exposes code 0xNN as
+/// U+F0NN — the convention Word writes into the ToUnicode CMaps it
+/// generates for these fonts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SymbolFamily {
+    Symbol,
+    ZapfDingbats,
+    Wingdings,
+}
+
+/// The symbol repertoire a `/BaseFont` name designates, or `None` for a font
+/// whose repertoire this reader does not know.
+///
+/// The name is compared once the decorations a producer adds to a font's
+/// own name are gone ([`symbol_family_name`]): the subset prefix, the CMap a
+/// Type0 font's name ends with, and a style. What is left must then be the
+/// family's name exactly, as `base14_table` asks of Symbol and ZapfDingbats
+/// and for the same reason: these repertoires share no code with each
+/// other, so reading a code through the wrong one is worse than not reading
+/// it at all. Only the Wingdings family itself qualifies — never Wingdings
+/// 2, Wingdings 3 or Webdings, which are different fonts with different
+/// repertoires.
+pub(crate) fn symbol_family(base_font: &str) -> Option<SymbolFamily> {
+    match symbol_family_name(base_font).as_str() {
+        "symbol" | "symbolmt" | "symbolitc" => Some(SymbolFamily::Symbol),
+        "zapfdingbats" | "dingbats" | "itczapfdingbats" | "zapfdingbatsitc" => {
+            Some(SymbolFamily::ZapfDingbats)
+        }
+        "wingdings" => Some(SymbolFamily::Wingdings),
+        _ => None,
+    }
+}
+
+/// A `/BaseFont` name in lower case without its subset prefix, without the
+/// `-Identity-H` or `-Identity-V` a Type0 font's name may end with, and
+/// without one style suffix (`,Bold`, `-Italic`, ` Regular`, `Regular`, …):
+/// a bold Symbol, which Word writes `Symbol,Bold`, draws the same glyph at
+/// each code as Symbol.
+fn symbol_family_name(base_font: &str) -> String {
+    let mut name = strip_subset_prefix(base_font).to_ascii_lowercase();
+    for cmap in ["-identity-h", "-identity-v"] {
+        if let Some(rest) = name.strip_suffix(cmap) {
+            name.truncate(rest.len());
+            break;
+        }
+    }
+    const STYLES: [&str; 6] = [
+        "bolditalic",
+        "boldoblique",
+        "bold",
+        "italic",
+        "oblique",
+        "regular",
+    ];
+    'styles: for style in STYLES {
+        if let Some(rest) = name.strip_suffix(style) {
+            let stem = rest.trim_end_matches([',', '-', ' ']);
+            // Only one separator, or none, between the name and its style.
+            if rest.len() - stem.len() <= 1 && !stem.is_empty() {
+                name.truncate(stem.len());
+                break 'styles;
+            }
+        }
+    }
+    name
+}
+
+/// Code → Unicode through a symbol family's own repertoire. `None` when
+/// the family has no glyph at that code.
+pub(crate) fn symbol_family_char(family: SymbolFamily, code: u8) -> Option<char> {
+    let enc: &[(u8, char)] = match family {
+        SymbolFamily::Symbol => SYMBOL_ENCODING,
+        SymbolFamily::ZapfDingbats => ZAPFDINGBATS_ENCODING,
+        SymbolFamily::Wingdings => WINGDINGS_ENCODING,
     };
     enc.binary_search_by_key(&code, |&(b, _)| b)
         .ok()
         .map(|i| enc[i].1)
 }
 
-/// Map a BaseFont name (possibly subset-prefixed, e.g. "ABCDEF+Times-Bold",
-/// or a common alias like "Arial" / "TimesNewRomanPSMT") to its width table.
-fn base14_table(base_font: &str) -> Option<&'static [(char, u16)]> {
-    // Strip subset prefix "ABCDEF+"
-    let name = match base_font.split_once('+') {
+/// A `/BaseFont` name without its subset prefix: "ABCDEF+Times-Bold" is a
+/// subset of "Times-Bold" and carries the same repertoire and metrics.
+pub(crate) fn strip_subset_prefix(base_font: &str) -> &str {
+    match base_font.split_once('+') {
         Some((prefix, rest))
             if prefix.len() == 6 && prefix.chars().all(|c| c.is_ascii_uppercase()) =>
         {
             rest
         }
         _ => base_font,
-    };
-    let lower = name.to_ascii_lowercase();
+    }
+}
+
+/// Map a BaseFont name (possibly subset-prefixed, e.g. "ABCDEF+Times-Bold",
+/// or a common alias like "Arial" / "TimesNewRomanPSMT") to its width table.
+fn base14_table(base_font: &str) -> Option<&'static [(char, u16)]> {
+    let lower = strip_subset_prefix(base_font).to_ascii_lowercase();
     let bold = lower.contains("bold");
     let italic = lower.contains("italic") || lower.contains("oblique");
     if lower.contains("courier") {
@@ -571,6 +654,58 @@ static ZAPFDINGBATS_ENCODING: &[(u8, char)] = &[
     (0xFB, '\u{27BB}'), (0xFC, '\u{27BC}'), (0xFD, '\u{27BD}'), (0xFE, '\u{27BE}'),
 ];
 
+/// Wingdings code → Unicode, from the proposal that brought the Wingdings
+/// repertoire into the standard: ISO/IEC JTC1/SC2/WG2 N4384 = UTC L2/12-368,
+/// "Proposal to add Wingdings and Webdings Symbols", whose per-character
+/// tables give each Wingdings code (as ID `w-1NNN`, NNN the decimal code) the
+/// UCS code point it is unified with or was proposed for. Entries proposed as
+/// new characters were accepted into Unicode 7.0, so some of them sit above
+/// the BMP (Supplemental Arrows-C, Ornamental Dingbats, Geometric Shapes
+/// Extended). 0x20 is the font's space, which a table of symbols does not
+/// cover. 0x7F is absent because Wingdings has no glyph there, and 0xFF,
+/// the Windows logo, because it is the one character the proposal leaves
+/// without a Unicode equivalent.
+#[rustfmt::skip]
+static WINGDINGS_ENCODING: &[(u8, char)] = &[
+    (0x20, ' '), (0x21, '\u{1F589}'), (0x22, '\u{2702}'), (0x23, '\u{2701}'), (0x24, '\u{1F453}'), (0x25, '\u{1F56D}'),
+    (0x26, '\u{1F56E}'), (0x27, '\u{1F56F}'), (0x28, '\u{1F57F}'), (0x29, '\u{2706}'), (0x2A, '\u{1F582}'), (0x2B, '\u{1F583}'),
+    (0x2C, '\u{1F4EA}'), (0x2D, '\u{1F4EB}'), (0x2E, '\u{1F4EC}'), (0x2F, '\u{1F4ED}'), (0x30, '\u{1F5C0}'), (0x31, '\u{1F5C1}'),
+    (0x32, '\u{1F5CE}'), (0x33, '\u{1F5CF}'), (0x34, '\u{1F5D0}'), (0x35, '\u{1F5C4}'), (0x36, '\u{23F3}'), (0x37, '\u{1F5AE}'),
+    (0x38, '\u{1F5B0}'), (0x39, '\u{1F5B2}'), (0x3A, '\u{1F5B3}'), (0x3B, '\u{1F5B4}'), (0x3C, '\u{1F5AB}'), (0x3D, '\u{1F5AC}'),
+    (0x3E, '\u{2707}'), (0x3F, '\u{270D}'), (0x40, '\u{1F58E}'), (0x41, '\u{270C}'), (0x42, '\u{1F58F}'), (0x43, '\u{1F44D}'),
+    (0x44, '\u{1F44E}'), (0x45, '\u{261C}'), (0x46, '\u{261E}'), (0x47, '\u{261D}'), (0x48, '\u{1F597}'), (0x49, '\u{1F590}'),
+    (0x4A, '\u{263A}'), (0x4B, '\u{1F610}'), (0x4C, '\u{2639}'), (0x4D, '\u{1F4A3}'), (0x4E, '\u{1F571}'), (0x4F, '\u{1F3F3}'),
+    (0x50, '\u{1F3F1}'), (0x51, '\u{2708}'), (0x52, '\u{263C}'), (0x53, '\u{1F322}'), (0x54, '\u{2744}'), (0x55, '\u{1F546}'),
+    (0x56, '\u{271E}'), (0x57, '\u{1F548}'), (0x58, '\u{2720}'), (0x59, '\u{2721}'), (0x5A, '\u{262A}'), (0x5B, '\u{262F}'),
+    (0x5C, '\u{1F549}'), (0x5D, '\u{2638}'), (0x5E, '\u{2648}'), (0x5F, '\u{2649}'), (0x60, '\u{264A}'), (0x61, '\u{264B}'),
+    (0x62, '\u{264C}'), (0x63, '\u{264D}'), (0x64, '\u{264E}'), (0x65, '\u{264F}'), (0x66, '\u{2650}'), (0x67, '\u{2651}'),
+    (0x68, '\u{2652}'), (0x69, '\u{2653}'), (0x6A, '\u{1F670}'), (0x6B, '\u{1F675}'), (0x6C, '\u{26AB}'), (0x6D, '\u{1F53E}'),
+    (0x6E, '\u{25FC}'), (0x6F, '\u{1F78F}'), (0x70, '\u{1F790}'), (0x71, '\u{2751}'), (0x72, '\u{2752}'), (0x73, '\u{1F79F}'),
+    (0x74, '\u{29EB}'), (0x75, '\u{25C6}'), (0x76, '\u{2756}'), (0x77, '\u{1F799}'), (0x78, '\u{2327}'), (0x79, '\u{2BB9}'),
+    (0x7A, '\u{2318}'), (0x7B, '\u{1F3F5}'), (0x7C, '\u{1F3F6}'), (0x7D, '\u{1F676}'), (0x7E, '\u{1F677}'), (0x80, '\u{1F10B}'),
+    (0x81, '\u{2780}'), (0x82, '\u{2781}'), (0x83, '\u{2782}'), (0x84, '\u{2783}'), (0x85, '\u{2784}'), (0x86, '\u{2785}'),
+    (0x87, '\u{2786}'), (0x88, '\u{2787}'), (0x89, '\u{2788}'), (0x8A, '\u{2789}'), (0x8B, '\u{1F10C}'), (0x8C, '\u{278A}'),
+    (0x8D, '\u{278B}'), (0x8E, '\u{278C}'), (0x8F, '\u{278D}'), (0x90, '\u{278E}'), (0x91, '\u{278F}'), (0x92, '\u{2790}'),
+    (0x93, '\u{2791}'), (0x94, '\u{2792}'), (0x95, '\u{2793}'), (0x96, '\u{1F662}'), (0x97, '\u{1F660}'), (0x98, '\u{1F661}'),
+    (0x99, '\u{1F663}'), (0x9A, '\u{1F65E}'), (0x9B, '\u{1F65C}'), (0x9C, '\u{1F65D}'), (0x9D, '\u{1F65F}'), (0x9E, '\u{2219}'),
+    (0x9F, '\u{2022}'), (0xA0, '\u{2B1D}'), (0xA1, '\u{2B58}'), (0xA2, '\u{1F786}'), (0xA3, '\u{1F788}'), (0xA4, '\u{1F78A}'),
+    (0xA5, '\u{1F78B}'), (0xA6, '\u{1F53F}'), (0xA7, '\u{25AA}'), (0xA8, '\u{1F78E}'), (0xA9, '\u{1F7C1}'), (0xAA, '\u{1F7C5}'),
+    (0xAB, '\u{2605}'), (0xAC, '\u{1F7CB}'), (0xAD, '\u{1F7CF}'), (0xAE, '\u{1F7D3}'), (0xAF, '\u{1F7D1}'), (0xB0, '\u{2BD0}'),
+    (0xB1, '\u{2316}'), (0xB2, '\u{2BCE}'), (0xB3, '\u{2BCF}'), (0xB4, '\u{2BD1}'), (0xB5, '\u{272A}'), (0xB6, '\u{2730}'),
+    (0xB7, '\u{1F550}'), (0xB8, '\u{1F551}'), (0xB9, '\u{1F552}'), (0xBA, '\u{1F553}'), (0xBB, '\u{1F554}'), (0xBC, '\u{1F555}'),
+    (0xBD, '\u{1F556}'), (0xBE, '\u{1F557}'), (0xBF, '\u{1F558}'), (0xC0, '\u{1F559}'), (0xC1, '\u{1F55A}'), (0xC2, '\u{1F55B}'),
+    (0xC3, '\u{2BB0}'), (0xC4, '\u{2BB1}'), (0xC5, '\u{2BB2}'), (0xC6, '\u{2BB3}'), (0xC7, '\u{2BB4}'), (0xC8, '\u{2BB5}'),
+    (0xC9, '\u{2BB6}'), (0xCA, '\u{2BB7}'), (0xCB, '\u{1F66A}'), (0xCC, '\u{1F66B}'), (0xCD, '\u{1F655}'), (0xCE, '\u{1F654}'),
+    (0xCF, '\u{1F657}'), (0xD0, '\u{1F656}'), (0xD1, '\u{1F650}'), (0xD2, '\u{1F651}'), (0xD3, '\u{1F652}'), (0xD4, '\u{1F653}'),
+    (0xD5, '\u{232B}'), (0xD6, '\u{2326}'), (0xD7, '\u{2B98}'), (0xD8, '\u{2B9A}'), (0xD9, '\u{2B99}'), (0xDA, '\u{2B9B}'),
+    (0xDB, '\u{2B88}'), (0xDC, '\u{2B8A}'), (0xDD, '\u{2B89}'), (0xDE, '\u{2B8B}'), (0xDF, '\u{1F868}'), (0xE0, '\u{1F86A}'),
+    (0xE1, '\u{1F869}'), (0xE2, '\u{1F86B}'), (0xE3, '\u{1F86C}'), (0xE4, '\u{1F86D}'), (0xE5, '\u{1F86F}'), (0xE6, '\u{1F86E}'),
+    (0xE7, '\u{1F878}'), (0xE8, '\u{1F87A}'), (0xE9, '\u{1F879}'), (0xEA, '\u{1F87B}'), (0xEB, '\u{1F87C}'), (0xEC, '\u{1F87D}'),
+    (0xED, '\u{1F87F}'), (0xEE, '\u{1F87E}'), (0xEF, '\u{21E6}'), (0xF0, '\u{21E8}'), (0xF1, '\u{21E7}'), (0xF2, '\u{21E9}'),
+    (0xF3, '\u{2B04}'), (0xF4, '\u{21F3}'), (0xF5, '\u{2B01}'), (0xF6, '\u{2B00}'), (0xF7, '\u{2B03}'), (0xF8, '\u{2B02}'),
+    (0xF9, '\u{1F8AC}'), (0xFA, '\u{1F8AD}'), (0xFB, '\u{1F5F6}'), (0xFC, '\u{2713}'), (0xFD, '\u{1F5F7}'), (0xFE, '\u{1F5F9}'),
+];
+
 /// Every width table, for exhaustive testing.
 #[cfg(test)]
 static ALL_TABLES: &[(&str, &[(char, u16)])] = &[
@@ -649,9 +784,48 @@ mod tests {
         assert!(alpha_w.is_some() && alpha_w != Some(500));
     }
 
+    /// A family is recognised whatever decorations its name carries — a
+    /// subset prefix, a Type0 CMap, a style — and only that family: a name
+    /// that merely contains it is another font.
+    #[test]
+    fn symbol_families_are_recognised_under_their_decorations() {
+        for (name, family) in [
+            ("Symbol", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+SymbolMT", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+Symbol,Bold", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+SymbolMT,Bold", Some(SymbolFamily::Symbol)),
+            ("Symbol-Bold", Some(SymbolFamily::Symbol)),
+            ("ABCDEF+Symbol-Identity-H", Some(SymbolFamily::Symbol)),
+            ("ZapfDingbats", Some(SymbolFamily::ZapfDingbats)),
+            ("ABCDEF+ZapfDingbatsITC", Some(SymbolFamily::ZapfDingbats)),
+            ("Wingdings", Some(SymbolFamily::Wingdings)),
+            ("ABCDEF+Wingdings-Regular", Some(SymbolFamily::Wingdings)),
+            (
+                "ABCDEF+Wingdings-Regular-Identity-H",
+                Some(SymbolFamily::Wingdings),
+            ),
+            ("Wingdings Regular", Some(SymbolFamily::Wingdings)),
+            ("WingdingsRegular", Some(SymbolFamily::Wingdings)),
+            ("ABCDEF+Wingdings,BoldItalic", Some(SymbolFamily::Wingdings)),
+            ("Wingdings-Identity-V", Some(SymbolFamily::Wingdings)),
+            // Other fonts, whose repertoires differ.
+            ("Wingdings2", None),
+            ("ABCDEF+Wingdings3-Bold", None),
+            ("Webdings", None),
+            ("SegoeUISymbol", None),
+            ("ABCDEF+MySymbol", None),
+            ("SymbolNeu", None),
+            ("Wingdings--Bold", None),
+            ("Bold", None),
+            ("TimesNewRomanPSMT", None),
+        ] {
+            assert_eq!(symbol_family(name), family, "{name}");
+        }
+    }
+
     #[test]
     fn encoding_tables_are_sorted_for_binary_search() {
-        for table in [SYMBOL_ENCODING, ZAPFDINGBATS_ENCODING] {
+        for table in [SYMBOL_ENCODING, ZAPFDINGBATS_ENCODING, WINGDINGS_ENCODING] {
             assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
         }
     }

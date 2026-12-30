@@ -2,7 +2,7 @@
 
 use super::get_number;
 use super::type1::BuiltinEncoding;
-use crate::glyph_names::glyph_name_to_string;
+use crate::glyph_names::glyph_name_to_font_string;
 use crate::tounicode::{CidDecodeStats, CodeMapping, FontCMaps};
 use crate::types::{
     BaseEncoding, BoldSource, FontEncoding, FontEncodingMap, FontLabel, FontWidthInfo,
@@ -1146,15 +1146,26 @@ fn type1_builtin_encoding(
                 .ok()
                 .and_then(|o| o.as_name().ok())
                 .map(String::from_utf8_lossy);
+            // A symbol font's `uniF0XX` names keep their code for the
+            // family's repertoire to read (`clean_symbol_pua`), and any
+            // other font's keep it where the byte would be DEL or a C1
+            // control (`glyph_names::is_font_code`), so those codes are a
+            // reading; any other private code point is none.
+            let symbol_font = base_font_name
+                .as_deref()
+                .and_then(crate::extractor::base14::symbol_family)
+                .is_some();
             let readings = names
                 .iter()
                 .filter(|(code, _)| !named_codes.contains(code))
                 .filter_map(|(code, name)| {
-                    let text = glyph_name_to_string(name).or_else(|| {
+                    let text = glyph_name_to_font_string(name, symbol_font).or_else(|| {
                         private_glyph_to_char(name, base_font_name.as_deref()).map(String::from)
                     })?;
-                    let private =
-                        |c: char| ('\u{E000}'..='\u{F8FF}').contains(&c) || c >= '\u{F0000}';
+                    let private = |c: char| {
+                        let own_code = crate::glyph_names::is_font_code(c, symbol_font);
+                        (('\u{E000}'..='\u{F8FF}').contains(&c) && !own_code) || c >= '\u{F0000}'
+                    };
                     let reads = !text.chars().any(private)
                         && !text.chars().all(crate::bidi::is_combining_mark);
                     reads.then_some((*code, text))
@@ -1272,6 +1283,12 @@ fn glyph_index_chars(
     let Some(ff_ref) = font_file() else {
         return HashMap::new();
     };
+    let symbol_font = font_dict
+        .get(b"BaseFont")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .and_then(|name| crate::extractor::base14::symbol_family(&String::from_utf8_lossy(name)))
+        .is_some();
     let cached = font_cache
         .numbered_glyphs_by_font_file
         .entry(ff_ref)
@@ -1283,7 +1300,7 @@ fn glyph_index_chars(
         .collect();
     if !unresolved.is_empty() {
         let resolved = font_file_data(doc, ff_ref)
-            .map(|data| resolve_numbered_glyph_names(&data, &unresolved))
+            .map(|data| resolve_numbered_glyph_names(&data, &unresolved, symbol_font))
             .unwrap_or_default();
         for name in unresolved {
             cached.insert(name.to_string(), resolved.get(name).cloned().flatten());
@@ -1300,7 +1317,13 @@ fn glyph_index_chars(
 /// a glyph the program does not identify. A stream holding a TrueType
 /// collection is read face by face: a glyph the program names, or a CID
 /// it maps, may sit in any member, while a bare index reads in the first.
-fn resolve_numbered_glyph_names(data: &[u8], names: &[&str]) -> HashMap<String, Option<String>> {
+/// `symbol_font` is the font's being one of the symbol families whose
+/// repertoire is known ([`crate::tounicode::glyph_text`]).
+fn resolve_numbered_glyph_names(
+    data: &[u8],
+    names: &[&str],
+    symbol_font: bool,
+) -> HashMap<String, Option<String>> {
     /// One face of the stream with its cmap's characters; what a glyph
     /// reads as is looked up for the glyph a name asks for, not for every
     /// glyph of the font.
@@ -1310,12 +1333,15 @@ fn resolve_numbered_glyph_names(data: &[u8], names: &[&str]) -> HashMap<String, 
         cmap_chars: HashMap<u16, char>,
     }
     impl Program<'_> {
-        fn text(&self, gid: u16) -> Option<String> {
+        fn text(&self, gid: u16, symbol_font: bool) -> Option<String> {
             match (&self.face, &self.bare_cff) {
-                (Some(face), _) => crate::tounicode::glyph_text(face, &self.cmap_chars, gid),
-                (None, Some(cff)) => {
-                    glyph_name_to_string(cff.glyph_name(ttf_parser::GlyphId(gid))?)
+                (Some(face), _) => {
+                    crate::tounicode::glyph_text(face, &self.cmap_chars, gid, symbol_font)
                 }
+                (None, Some(cff)) => glyph_name_to_font_string(
+                    cff.glyph_name(ttf_parser::GlyphId(gid))?,
+                    symbol_font,
+                ),
                 (None, None) => None,
             }
         }
@@ -1366,18 +1392,18 @@ fn resolve_numbered_glyph_names(data: &[u8], names: &[&str]) -> HashMap<String, 
             .iter()
             .find_map(|program| program.glyph_by_name(name).map(|gid| (program, gid)))
         {
-            return program.text(gid);
+            return program.text(gid, symbol_font);
         }
         match numbered_glyph_name(name)? {
-            NumberedGlyph::Index(index) => first.text(index),
+            NumberedGlyph::Index(index) => first.text(index, symbol_font),
             NumberedGlyph::Cid(cid) => {
                 if let Some((program, gid)) = programs
                     .iter()
                     .find_map(|program| program.glyph_by_cid(cid).map(|gid| (program, gid)))
                 {
-                    return program.text(gid);
+                    return program.text(gid, symbol_font);
                 }
-                first.text(cid)
+                first.text(cid, symbol_font)
             }
         }
     };
@@ -1932,6 +1958,11 @@ pub(crate) fn parse_encoding_dictionary(
     let mut glyph_names = HashMap::new();
     let mut unread_names = HashMap::new();
     let mut current_code: u8 = 0;
+    // A symbol font's `uniF0XX` names keep their code for the family's
+    // repertoire to read (`clean_symbol_pua`).
+    let symbol_font = base_font_name
+        .and_then(crate::extractor::base14::symbol_family)
+        .is_some();
     let mut ligature_count = 0u32;
     let mut gid_codes: Vec<u8> = Vec::new();
     let mut gid_names: Vec<(u8, String)> = Vec::new();
@@ -1951,7 +1982,7 @@ pub(crate) fn parse_encoding_dictionary(
                 // What the name stands for: one character, or the letters
                 // of a ligature named by its components (`f_t`) or by a
                 // `uni` sequence.
-                let mapped = glyph_name_to_string(&glyph_name).or_else(|| {
+                let mapped = glyph_name_to_font_string(&glyph_name, symbol_font).or_else(|| {
                     private_glyph_to_char(&glyph_name, base_font_name).map(String::from)
                 });
                 let mut chars = mapped.as_deref().unwrap_or_default().chars();
@@ -3075,7 +3106,7 @@ pub(crate) fn extract_text_from_operand(
         }
     })();
     result.map(|text| {
-        let (text, legacy_symbol_rewrite) = clean_symbol_pua(text);
+        let (text, legacy_symbol_rewrite) = clean_symbol_pua(text, base_font_name);
         let text = remap_texcm_math_symbols(text, base_font_name);
         (
             normalize_cp1252_controls(text, use_cp1252_fallback),
@@ -3210,12 +3241,38 @@ fn should_use_cp1252_single_byte_fallback(
     !non_cp1252_names.iter().any(|name| font_name.contains(name))
 }
 
-/// Apply the existing private-use cleanup without changing its output.
-/// The boolean records an actual heuristic rewrite, not a proven Unicode alias.
-fn clean_symbol_pua(text: String) -> (String, bool) {
+/// Read the private-use codes U+F000..=U+F0FF that symbol fonts produce: a
+/// Windows symbol font's (3,0) cmap exposes its code 0xNN at U+F0NN, and the
+/// ToUnicode CMaps generators build from such a cmap — Word's above all —
+/// pass that convention straight into the PDF, so U+F0B3 means "code 0xB3 of
+/// this font", not "the character U+F0B3".
+///
+/// For a font whose repertoire is known (`base14::symbol_family`: Symbol,
+/// ZapfDingbats, Wingdings) the code is read through that family's own table,
+/// which is the only way to tell the families apart: 0xB3 is ≥ in Symbol,
+/// 0xA7 is ♣ in Symbol but ▪ in Wingdings, 0xE0 is a rightwards arrow in
+/// Wingdings. A code the family has no glyph for keeps its private code
+/// point, which says "a glyph this reader cannot name" without inventing a
+/// character. That also keeps F080..=F09F out of the C1 control range, where
+/// dropping the offset put them: `normalize_cp1252_controls` lifts those back
+/// out for a simple font, but it is skipped for the Type0 fonts Word writes,
+/// so U+F09F reached the caller as U+009F.
+///
+/// Any other font's repertoire is unknown, so the legacy guess stands: the
+/// codes Word's bullet library draws a bullet with become one, F0FC a check
+/// mark, and the rest drop the F000 offset as if the font were Latin-1 —
+/// except F080..=F09F, which read as Windows-1252 where Latin-1 has C1
+/// controls, and keep their private code point at the five codes that code
+/// page leaves unassigned. Below F020, and at F07F (DEL), the code point is
+/// kept as well: no code becomes a control character.
+///
+/// The boolean records a rewrite by that legacy guess — not a reading
+/// through a known repertoire, which is a decoding and not a guess at all.
+fn clean_symbol_pua(text: String, base_font_name: Option<&str>) -> (String, bool) {
     if !text.chars().any(|c| ('\u{F000}'..='\u{F0FF}').contains(&c)) {
         return (text, false);
     }
+    let family = base_font_name.and_then(crate::extractor::base14::symbol_family);
     let mut rewritten = false;
     let text = text
         .chars()
@@ -3225,13 +3282,29 @@ fn clean_symbol_pua(text: String) -> (String, bool) {
                 return c;
             }
             let low = code - 0xF000;
+            if let Some(family) = family {
+                return crate::extractor::base14::symbol_family_char(family, low as u8)
+                    .unwrap_or(c);
+            }
             let replacement = match low {
                 // Common bullets
                 0xA1 | 0xA7 | 0xB7 => '\u{2022}',
                 // Checkmark
                 0xFC => '\u{2713}',
+                // Where Latin-1 has C1 controls, the Windows code page the
+                // fonts are made for has characters: read those, as
+                // `normalize_cp1252_controls` does for a simple font (it is
+                // skipped for a Type0 one). Its five unassigned codes keep
+                // their private code point rather than become a control.
+                0x80..=0x9F => match decode_single_byte_fallback_char(low as u8, true) {
+                    ch if ('\u{0080}'..='\u{009F}').contains(&ch) => c,
+                    ch => ch,
+                },
                 // Printable ASCII range and Latin-1 above: strip F000 offset
-                0x20..=0xFF => char::from_u32(low).unwrap_or(c),
+                // (DEL, 0x7F, is a control too and keeps its code point)
+                0x20..=0xFF => char::from_u32(low)
+                    .filter(|ch| !ch.is_control())
+                    .unwrap_or(c),
                 _ => c,
             };
             rewritten |= replacement != c;
@@ -6680,8 +6753,107 @@ mod tests {
             ("Price \u{f024}", "Price $", true),
         ] {
             assert_eq!(
-                clean_symbol_pua(source.to_string()),
+                clean_symbol_pua(source.to_string(), None),
                 (expected.to_string(), rewritten)
+            );
+            // A font whose repertoire this reader does not know is read
+            // exactly as one with no name at all.
+            assert_eq!(
+                clean_symbol_pua(source.to_string(), Some("ABCDEF+TimesNewRomanPSMT")),
+                (expected.to_string(), rewritten)
+            );
+        }
+    }
+
+    /// The legacy guess reads a font of unknown repertoire as Latin-1 once
+    /// the offset is gone; where Latin-1 has C1 controls it reads the
+    /// Windows code page instead, as a simple font's bytes are read, and a
+    /// code that code page leaves unassigned keeps its private code point:
+    /// no code yields a control, whichever kind of font it comes from.
+    #[test]
+    fn the_legacy_guess_never_yields_a_control() {
+        for base_font in [None, Some("ABCDEF+TimesNewRomanPSMT"), Some("Wingdings2")] {
+            assert_eq!(
+                clean_symbol_pua("\u{f09f}\u{f085}\u{f080}\u{f092}".to_string(), base_font),
+                ("\u{0178}\u{2026}\u{20AC}\u{2019}".to_string(), true),
+                "{base_font:?}"
+            );
+            for unassigned in [
+                "\u{f081}", "\u{f08d}", "\u{f08f}", "\u{f090}", "\u{f09d}", "\u{f07f}",
+            ] {
+                assert_eq!(
+                    clean_symbol_pua(unassigned.to_string(), base_font),
+                    (unassigned.to_string(), false),
+                    "{base_font:?} {unassigned:?}"
+                );
+            }
+            for code in 0xF000..=0xF0FF_u32 {
+                let source = char::from_u32(code).unwrap().to_string();
+                let (text, _) = clean_symbol_pua(source, base_font);
+                assert!(
+                    !text.chars().any(char::is_control),
+                    "{base_font:?} U+{code:04X} read as {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_known_symbol_family_reads_private_codes_through_its_own_repertoire() {
+        for (base_font, source, expected) in [
+            // The signs Word writes as private codes, and the bullet the
+            // legacy guess already read correctly.
+            (
+                "ABCDEF+Symbol",
+                "\u{f0b3}\u{f0a3}\u{f06d}\u{f061}\u{f0b4}\u{f0b7}",
+                "\u{2265}\u{2264}\u{00B5}\u{03B1}\u{00D7}\u{2022}",
+            ),
+            // The same code, read through three repertoires.
+            ("SymbolMT", "\u{f0a7}", "\u{2663}"),
+            ("ABCDEF+Wingdings-Regular", "\u{f0a7}", "\u{25AA}"),
+            ("ZapfDingbats", "\u{f0a7}", "\u{2767}"),
+            // Wingdings arrows and its own check mark and bullet.
+            (
+                "Wingdings",
+                "\u{f0e0}\u{f0d8}\u{f0fc}\u{f09f}",
+                "\u{1F86A}\u{2B9A}\u{2713}\u{2022}",
+            ),
+            // A code the repertoire has no glyph for keeps its private code
+            // point: no character is invented, and no C0/C1 control is
+            // emitted where dropping the offset would produce one.
+            (
+                "Wingdings",
+                "\u{f07f}\u{f0ff}\u{f010}",
+                "\u{f07f}\u{f0ff}\u{f010}",
+            ),
+            // Text around the codes is untouched.
+            ("ABCDEF+Symbol", "n \u{f0b3} 3", "n \u{2265} 3"),
+        ] {
+            assert_eq!(
+                clean_symbol_pua(source.to_string(), Some(base_font)),
+                (expected.to_string(), false),
+                "{base_font} should read {source:?} through its own repertoire"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_wingdings_family_itself_is_read_as_wingdings() {
+        // Wingdings 2, Wingdings 3 and Webdings share the code space but
+        // not the repertoire, and a font that merely mentions the name is
+        // not it either: all keep the legacy reading.
+        for base_font in [
+            "Wingdings2",
+            "Wingdings 2",
+            "ABCDEF+Wingdings3",
+            "Webdings",
+            "MyWingdings",
+            "WingdingsClone",
+        ] {
+            assert_eq!(
+                clean_symbol_pua("\u{f0e0}".to_string(), Some(base_font)),
+                ("\u{00E0}".to_string(), true),
+                "{base_font} must not be read as Wingdings"
             );
         }
     }
