@@ -841,11 +841,14 @@ fn is_parallel_prose_table(table: &crate::tables::Table) -> bool {
     is_parallel
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TableOutputMode {
     Markdown,
     #[cfg(feature = "ocr")]
     CompleteTables,
+    /// Structured grids only; no Markdown is produced. Body-font detection
+    /// also anchors columns of figures on their right edge.
+    Structured(crate::tables::TableLimits),
 }
 
 struct TableDetectionOutput {
@@ -855,6 +858,9 @@ struct TableDetectionOutput {
     markdown_by_page: HashMap<u32, Vec<PositionedMarkdown>>,
     #[cfg(feature = "ocr")]
     complete_tables: Vec<(u32, crate::tables::Table)>,
+    structured_tables: Vec<crate::tables::StructuredTable>,
+    structured_cells_used: usize,
+    tables_truncated: bool,
 }
 
 impl TableDetectionOutput {
@@ -866,17 +872,42 @@ impl TableDetectionOutput {
             markdown_by_page: HashMap::new(),
             #[cfg(feature = "ocr")]
             complete_tables: Vec::new(),
+            structured_tables: Vec::new(),
+            structured_cells_used: 0,
+            tables_truncated: false,
         }
     }
 
+    /// Record a detected table. `items` is the slice its `item_indices`
+    /// point into.
     fn record(
         &mut self,
         page: u32,
         table: &crate::tables::Table,
+        items: &[TextItem],
         chart_order: Option<ChartProseOrder>,
     ) {
         self.pages_with_detected_tables.insert(page);
         match self.mode {
+            TableOutputMode::Structured(limits) => {
+                if self.tables_truncated {
+                    return;
+                }
+                let (structured, budget_hit) = crate::tables::build_structured_table(
+                    table,
+                    items,
+                    page,
+                    &limits,
+                    &mut self.structured_cells_used,
+                );
+                if !structured.is_empty() {
+                    self.pages_with_tables.insert(page);
+                    self.structured_tables.extend(structured);
+                }
+                if budget_hit {
+                    self.tables_truncated = true;
+                }
+            }
             TableOutputMode::Markdown => {
                 self.pages_with_tables.insert(page);
                 self.markdown_by_page
@@ -913,6 +944,8 @@ struct MarkdownConversionOutput {
     markdown: String,
     #[cfg(feature = "ocr")]
     detected_tables: Vec<(u32, crate::tables::Table)>,
+    structured_tables: Vec<crate::tables::StructuredTable>,
+    tables_truncated: bool,
 }
 
 /// Derive a side-by-side split from rect hint regions.
@@ -1472,6 +1505,31 @@ pub(crate) fn to_markdown_from_items_with_rects_and_lines(
     .markdown
 }
 
+/// Run the Markdown pipeline's table detection and return each table as a
+/// structured grid, in PDF user space, bounded by `limits`. Returns the
+/// built tables and whether `limits.max_total_cells` stopped generation
+/// early. Detection is the Markdown pipeline's, with one addition:
+/// body-font regions also accept columns of figures that line up on their
+/// right edge.
+pub(crate) fn structured_tables_from_items(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    rects: &[crate::types::PdfRect],
+    pdf_lines: &[crate::types::PdfLine],
+    context: MarkdownDocumentContext<'_>,
+    limits: crate::tables::TableLimits,
+) -> (Vec<crate::tables::StructuredTable>, bool) {
+    let out = convert_items_with_rects_lines_and_table_output(
+        items,
+        options,
+        rects,
+        pdf_lines,
+        context,
+        TableOutputMode::Structured(limits),
+    );
+    (out.structured_tables, out.tables_truncated)
+}
+
 /// Run the ordinary Markdown table pipeline but return only structurally
 /// complete data tables. Supplemental OCR uses this to keep detector behavior
 /// identical without parsing the serialized Markdown back into tables.
@@ -1521,7 +1579,8 @@ fn convert_items_with_rects_lines_and_table_output(
 ) -> MarkdownConversionOutput {
     use crate::tables::{
         content_width, detect_tables_from_lines, detect_tables_from_rects,
-        detect_tables_from_struct_tree, detect_tables_with_page_width, try_build_rect_guided_table,
+        detect_tables_from_struct_tree, detect_tables_with_page_width,
+        detect_tables_with_page_width_and_anchors, try_build_rect_guided_table,
     };
     use crate::types::ItemType;
 
@@ -1626,6 +1685,11 @@ fn convert_items_with_rects_lines_and_table_output(
     let mut page_chart_prose_orders: HashMap<u32, ChartProseOrder> = HashMap::new();
 
     for page in pages {
+        if matches!(table_output_mode, TableOutputMode::Structured(_))
+            && table_output.tables_truncated
+        {
+            break;
+        }
         let group = page_groups.get(&page).unwrap();
         let page_items: Vec<TextItem> = group.iter().map(|(_, item)| (*item).clone()).collect();
         let page_content_width = content_width(&page_items);
@@ -1807,7 +1871,7 @@ fn convert_items_with_rects_lines_and_table_output(
                             }
                         }
                     }
-                    table_output.record(page, table, chart_prose_order);
+                    table_output.record(page, table, band_items, chart_prose_order);
                 }
             }
 
@@ -1831,7 +1895,7 @@ fn convert_items_with_rects_lines_and_table_output(
                         }
                     }
                 }
-                table_output.record(page, table, chart_prose_order);
+                table_output.record(page, table, band_items, chart_prose_order);
             }
 
             // 2. Line-based detection on unclaimed items (when rects didn't find tables)
@@ -1846,7 +1910,7 @@ fn convert_items_with_rects_lines_and_table_output(
                             }
                         }
                     }
-                    table_output.record(page, table, chart_prose_order);
+                    table_output.record(page, table, band_items, chart_prose_order);
                 }
             }
 
@@ -1882,7 +1946,7 @@ fn convert_items_with_rects_lines_and_table_output(
                                 }
                             }
                         }
-                        table_output.record(page, &table, chart_prose_order);
+                        table_output.record(page, &table, &inside_items, chart_prose_order);
                         for &band_idx in &inside_map {
                             rect_claimed.insert(band_idx);
                         }
@@ -1940,7 +2004,7 @@ fn convert_items_with_rects_lines_and_table_output(
                                 }
                             }
                         }
-                        table_output.record(page, &table, chart_prose_order);
+                        table_output.record(page, &table, subset_items, chart_prose_order);
                     }
                 };
 
@@ -2002,7 +2066,7 @@ fn convert_items_with_rects_lines_and_table_output(
                             }
                         }
                     }
-                    table_output.record(page, &table, chart_prose_order);
+                    table_output.record(page, &table, band_items, chart_prose_order);
                 }
             }
         }
@@ -2061,7 +2125,7 @@ fn convert_items_with_rects_lines_and_table_output(
                             table_items.insert(global_idx);
                         }
                     }
-                    table_output.record(page, table, chart_prose_order);
+                    table_output.record(page, table, &page_text, chart_prose_order);
                 }
             }
         }
@@ -2127,9 +2191,57 @@ fn convert_items_with_rects_lines_and_table_output(
                         }
                     }
                 }
-                table_output.record(page, table, chart_prose_order);
+                table_output.record(page, table, &chart_free, chart_prose_order);
             }
         }
+        // Structured output only: a page with no table yet gets one more
+        // body-font pass that matches columns of figures on their right
+        // edge. A financial statement whose amounts line up on the right and
+        // whose value columns sit close together is found by no detector
+        // above; pages that already have a table keep exactly the tables the
+        // Markdown shows.
+        if matches!(table_output_mode, TableOutputMode::Structured(_))
+            && !table_output.has_tables_on_page(page)
+            && !table_output.tables_truncated
+        {
+            let (chart_free, chart_free_map): (Vec<TextItem>, Vec<usize>) = page_items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !in_chart(item))
+                .map(|(i, item)| (item.clone(), i))
+                .unzip();
+            let figure_tables = detect_tables_with_page_width_and_anchors(
+                &chart_free,
+                base_size,
+                false,
+                page_content_width,
+                true,
+            );
+            for table in &figure_tables {
+                if is_parallel_prose_table(table)
+                    || is_running_furniture_table(&chart_free, table, &running_furniture)
+                {
+                    continue;
+                }
+                for &idx in &table.item_indices {
+                    if let Some(&(global_idx, _)) = chart_free_map
+                        .get(idx)
+                        .and_then(|&page_idx| group.get(page_idx))
+                    {
+                        table_items.insert(global_idx);
+                    }
+                }
+                table_output.record(page, table, &chart_free, chart_prose_order);
+            }
+        }
+    }
+
+    if matches!(table_output_mode, TableOutputMode::Structured(_)) {
+        return MarkdownConversionOutput {
+            structured_tables: table_output.structured_tables,
+            tables_truncated: table_output.tables_truncated,
+            ..MarkdownConversionOutput::default()
+        };
     }
 
     #[cfg(feature = "ocr")]
@@ -2408,6 +2520,8 @@ fn convert_items_with_rects_lines_and_table_output(
         markdown,
         #[cfg(feature = "ocr")]
         detected_tables,
+        structured_tables: Vec::new(),
+        tables_truncated: false,
     }
 }
 
@@ -2427,7 +2541,7 @@ mod tests {
             vec![vec!["header a".into(), "header b".into()]],
             vec![0, 1],
         );
-        output.record(1, &incomplete, None);
+        output.record(1, &incomplete, &[], None);
         assert!(output.has_detected_tables_on_page(1));
         assert!(!output.has_tables_on_page(1));
         assert!(output.complete_tables.is_empty());
@@ -2441,7 +2555,7 @@ mod tests {
             ],
             vec![0, 1, 2, 3],
         );
-        output.record(1, &complete, None);
+        output.record(1, &complete, &[], None);
         assert!(output.has_tables_on_page(1));
         assert_eq!(output.complete_tables.len(), 1);
     }

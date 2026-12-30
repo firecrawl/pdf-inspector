@@ -1281,6 +1281,83 @@ pub fn extract_tables_with_structure_cells(
     })
 }
 
+/// One detected table from `extractTables`.
+#[napi(object)]
+pub struct StructuredTableJs {
+    /// 1-indexed page.
+    pub page: u32,
+    /// `[x0, y0, x1, y1]` in PDF points, top-left origin, relative to the
+    /// page's visible page box.
+    pub bbox: Vec<f64>,
+    pub n_rows: u32,
+    pub n_cols: u32,
+    /// Leading rows that are column headers (2+ under a spanner header).
+    pub header_rows: u32,
+    /// Origin cells in row-major order; a spanning cell appears once, at
+    /// its top-left position. `pagePtBbox` is in the same frame as `bbox`.
+    pub cells: Vec<StructuredCellJs>,
+    /// `true` when size limits cut rows, columns or spans from this table.
+    pub truncated: bool,
+}
+
+/// Result of `extractTables`.
+#[napi(object)]
+pub struct PdfTablesResult {
+    pub page_count: u32,
+    /// 1-indexed pages without a usable text layer; tables on them are not
+    /// found.
+    pub pages_needing_ocr: Vec<u32>,
+    /// `true` when the document-wide cell budget dropped later tables.
+    pub tables_truncated: bool,
+    pub tables: Vec<StructuredTableJs>,
+}
+
+/// Detect tables and return each as a structured grid: cells with
+/// row/column spans and boxes, plus the number of header rows. Uses the
+/// same table detection as `processPdf`. `pages` is 1-indexed.
+#[napi]
+pub fn extract_tables(buffer: Buffer, pages: Option<Vec<u32>>) -> Result<PdfTablesResult> {
+    let bytes: Vec<u8> = buffer.to_vec();
+    catch_panic("extract_tables", move || {
+        let mut opts = pdf_inspector::PdfOptions::new().tables(true);
+        if let Some(p) = pages {
+            opts = opts.pages(p);
+        }
+        let result = pdf_inspector::process_pdf_mem_with_options(&bytes, opts)
+            .map_err(|e| to_napi_err(e, "extract_tables"))?;
+        Ok(PdfTablesResult {
+            page_count: result.page_count,
+            pages_needing_ocr: result.pages_needing_ocr,
+            tables_truncated: result.tables_truncated,
+            tables: result
+                .tables
+                .into_iter()
+                .map(|t| StructuredTableJs {
+                    page: t.page,
+                    bbox: t.bbox.iter().map(|v| *v as f64).collect(),
+                    n_rows: t.n_rows as u32,
+                    n_cols: t.n_cols as u32,
+                    header_rows: t.header_rows as u32,
+                    truncated: t.truncated,
+                    cells: t
+                        .cells
+                        .into_iter()
+                        .map(|c| StructuredCellJs {
+                            row: c.row as u32,
+                            col: c.col as u32,
+                            rowspan: c.rowspan as u32,
+                            colspan: c.colspan as u32,
+                            is_header: c.is_header,
+                            text: c.text,
+                            page_pt_bbox: c.page_pt_bbox.iter().map(|v| *v as f64).collect(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+    })
+}
+
 /// One result from `extractTablesWithStructureAuto` — markdown plus a
 /// diagnostic flag identifying which path produced it.
 ///

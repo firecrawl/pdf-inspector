@@ -557,6 +557,27 @@ pub(crate) fn detect_tables_with_page_width(
     skip_body_font: bool,
     page_width: f32,
 ) -> Vec<Table> {
+    detect_tables_with_page_width_and_anchors(
+        items,
+        base_font_size,
+        skip_body_font,
+        page_width,
+        false,
+    )
+}
+
+/// [`detect_tables_with_page_width`] with a choice of column anchor for the
+/// body-font region check. With `right_aligned_figures`, a column of figures
+/// is matched on its right edge instead of its start: amounts in a financial
+/// statement line up on the right, so their starts drift with each value's
+/// width. Only the structured-table pass turns this on.
+pub(crate) fn detect_tables_with_page_width_and_anchors(
+    items: &[TextItem],
+    base_font_size: f32,
+    skip_body_font: bool,
+    page_width: f32,
+    right_aligned_figures: bool,
+) -> Vec<Table> {
     if items.len() < 6 {
         return vec![];
     }
@@ -723,7 +744,7 @@ pub(crate) fn detect_tables_with_page_width(
                 .filter(|(idx, _)| !body_script_flags[*idx])
                 .cloned()
                 .collect();
-            let regions = find_table_regions_strict(&region_evidence);
+            let regions = find_table_regions_strict(&region_evidence, right_aligned_figures);
             log::debug!("body-font: {} strict regions found", regions.len());
 
             for (y_min, y_max, _x_min, _x_max) in &regions {
@@ -822,53 +843,113 @@ fn find_table_regions(items: &[(usize, &TextItem)]) -> Vec<(f32, f32)> {
     regions
 }
 
+/// A run that reads as a figure: digits with the currency signs, separators,
+/// brackets and dashes amounts are printed with, or a lone dash for nil.
+pub(crate) fn is_figure_text(text: &str) -> bool {
+    let text = text.trim();
+    let is_nil = matches!(text, "-" | "\u{2012}" | "\u{2013}" | "\u{2014}");
+    is_nil
+        || (text.chars().any(|c| c.is_numeric())
+            && text.chars().all(|c| {
+                c.is_numeric()
+                    || c.is_whitespace()
+                    || matches!(
+                        c,
+                        ',' | '.'
+                            | '\u{066B}'
+                            | '\u{066C}'
+                            | '$'
+                            | '\u{20AC}'
+                            | '\u{00A3}'
+                            | '\u{00A5}'
+                            | '%'
+                            | '('
+                            | ')'
+                            | '-'
+                            | '\u{2012}'
+                            | '\u{2013}'
+                            | '\u{2014}'
+                            | '+'
+                    )
+            }))
+}
+
+/// A row of a strict region candidate: its y, cluster starts and cluster
+/// anchors.
+type QualifyingRow = (f32, Vec<f32>, Vec<f32>);
+
 /// Find Y-regions for body-font table candidates using strict structural criteria.
 /// Requires rows with 3+ distinct X-position clusters to qualify, and verifies
 /// that column positions are consistent across rows (tables have fixed columns,
 /// paragraph text has varying word positions).
-fn find_table_regions_strict(items: &[(usize, &TextItem)]) -> Vec<(f32, f32, f32, f32)> {
+fn find_table_regions_strict(
+    items: &[(usize, &TextItem)],
+    right_aligned_figures: bool,
+) -> Vec<(f32, f32, f32, f32)> {
     if items.is_empty() {
         return vec![];
     }
 
     // Step 1: Group items by Y position (8pt tolerance for same row)
-    let mut row_groups: Vec<(f32, Vec<f32>)> = Vec::new();
+    let mut row_groups: Vec<(f32, Vec<(f32, &TextItem)>)> = Vec::new();
     for (_, item) in items {
         let mut found = false;
         for (center, x_positions) in row_groups.iter_mut() {
             if (item.y - *center).abs() < 8.0 {
-                x_positions.push(item.x);
+                x_positions.push((item.x, item));
                 found = true;
                 break;
             }
         }
         if !found {
-            row_groups.push((item.y, vec![item.x]));
+            row_groups.push((item.y, vec![(item.x, item)]));
         }
     }
 
     // Step 2: Filter to rows with 3+ distinct X-position clusters (20pt tolerance)
     // Collect cluster start positions for cross-row alignment analysis
-    let mut qualifying_rows: Vec<(f32, Vec<f32>)> = Vec::new(); // (y, cluster_starts)
+    // (y, cluster_starts, cluster_anchors). The anchor is the start, or the
+    // right edge of a cluster of figures when `right_aligned_figures` is set.
+    let mut qualifying_rows: Vec<QualifyingRow> = Vec::new();
     for (y, x_positions) in &row_groups {
         let mut sorted_xs = x_positions.clone();
-        sorted_xs.sort_by(|a, b| a.total_cmp(b));
+        sorted_xs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         if sorted_xs.is_empty() {
             continue;
         }
 
-        let mut cluster_starts: Vec<f32> = vec![sorted_xs[0]];
-        let mut last_x = sorted_xs[0];
-        for &x in &sorted_xs[1..] {
+        let mut clusters: Vec<Vec<&TextItem>> = vec![vec![sorted_xs[0].1]];
+        let mut cluster_starts: Vec<f32> = vec![sorted_xs[0].0];
+        let mut last_x = sorted_xs[0].0;
+        for &(x, item) in &sorted_xs[1..] {
             if x - last_x > 20.0 {
                 cluster_starts.push(x);
+                clusters.push(vec![item]);
                 last_x = x;
+            } else if let Some(cluster) = clusters.last_mut() {
+                cluster.push(item);
             }
         }
 
         if cluster_starts.len() >= 2 {
-            qualifying_rows.push((*y, cluster_starts));
+            let anchors = cluster_starts
+                .iter()
+                .zip(&clusters)
+                .map(|(&start, cluster)| {
+                    if right_aligned_figures
+                        && cluster.iter().all(|item| is_figure_text(&item.text))
+                    {
+                        cluster
+                            .iter()
+                            .map(|item| item.x + item.width.max(0.0))
+                            .fold(start, f32::max)
+                    } else {
+                        start
+                    }
+                })
+                .collect();
+            qualifying_rows.push((*y, cluster_starts, anchors));
         }
     }
 
@@ -898,8 +979,8 @@ fn find_table_regions_strict(items: &[(usize, &TextItem)]) -> Vec<(f32, f32, f32
         25.0
     };
 
-    let mut candidate_regions: Vec<Vec<&(f32, Vec<f32>)>> = Vec::new();
-    let mut current_region: Vec<&(f32, Vec<f32>)> = vec![&qualifying_rows[0]];
+    let mut candidate_regions: Vec<Vec<&QualifyingRow>> = Vec::new();
+    let mut current_region: Vec<&QualifyingRow> = vec![&qualifying_rows[0]];
 
     for row in qualifying_rows.iter().skip(1) {
         let prev_y = current_region.last().unwrap().0;
@@ -928,8 +1009,8 @@ fn find_table_regions_strict(items: &[(usize, &TextItem)]) -> Vec<(f32, f32, f32
 
         for i in 0..num_rows {
             for j in (i + 1)..num_rows {
-                let centers_a = &region_rows[i].1;
-                let centers_b = &region_rows[j].1;
+                let centers_a = &region_rows[i].2;
+                let centers_b = &region_rows[j].2;
 
                 let matches_a = centers_a
                     .iter()
@@ -964,12 +1045,12 @@ fn find_table_regions_strict(items: &[(usize, &TextItem)]) -> Vec<(f32, f32, f32
             // Compute X bounds from qualifying row cluster positions
             let x_min = region_rows
                 .iter()
-                .flat_map(|(_, clusters)| clusters.iter())
+                .flat_map(|(_, clusters, _)| clusters.iter())
                 .cloned()
                 .fold(f32::INFINITY, f32::min);
             let x_max = region_rows
                 .iter()
-                .flat_map(|(_, clusters)| clusters.iter())
+                .flat_map(|(_, clusters, _)| clusters.iter())
                 .cloned()
                 .fold(f32::NEG_INFINITY, f32::max);
             regions.push((y_min - 5.0, y_max + 5.0, x_min - 15.0, x_max + 50.0));
@@ -4067,5 +4148,19 @@ mod tests {
             vec!["Section D".into(), "TBD".into()],
         ];
         assert!(!is_page_number_toc(&cells));
+    }
+
+    #[test]
+    fn figure_text_accepts_ascii_and_unicode_numeric_amounts() {
+        assert!(is_figure_text("$ 12,401.50"));
+        assert!(is_figure_text("(3,118)"));
+        assert!(is_figure_text("-"));
+        assert!(is_figure_text("\u{2012}"));
+        assert!(is_figure_text(
+            "\u{0661}\u{066C}\u{0662}\u{0663}\u{0664}\u{066B}\u{0665}"
+        ));
+        assert!(is_figure_text("\u{06F4}\u{06F2}%"));
+        assert!(!is_figure_text("Revenue"));
+        assert!(!is_figure_text("Q1 2025"));
     }
 }
