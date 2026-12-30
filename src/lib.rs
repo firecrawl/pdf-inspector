@@ -264,6 +264,13 @@ pub struct PdfOptions {
     /// Password for decrypting an encrypted PDF. `None` falls back to the
     /// empty password (owner-only encryption).
     pub password: Option<String>,
+    /// Most text items, links and form fields included, to gather from the
+    /// document. Going over fails with [`PdfError::TooManyTextItems`]. The
+    /// count is checked after each page, so one page can briefly exceed it.
+    /// With a [`page_filter`](Self::page_filter), only the selected pages can
+    /// cause the failure; other pages read for page-number context are left
+    /// out instead. `None` (the default) sets no limit.
+    pub max_text_items: Option<usize>,
 }
 
 // Manual `Debug` so the password is never leaked through debug logging or a
@@ -276,6 +283,7 @@ impl std::fmt::Debug for PdfOptions {
             .field("markdown", &self.markdown)
             .field("page_filter", &self.page_filter)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("max_text_items", &self.max_text_items)
             .finish()
     }
 }
@@ -288,6 +296,7 @@ impl Default for PdfOptions {
             markdown: MarkdownOptions::default(),
             page_filter: None,
             password: None,
+            max_text_items: None,
         }
     }
 }
@@ -321,6 +330,12 @@ impl PdfOptions {
     /// Set markdown formatting options.
     pub fn markdown(mut self, options: MarkdownOptions) -> Self {
         self.markdown = options;
+        self
+    }
+
+    /// Set the most text items to hold in memory at once.
+    pub fn max_text_items(mut self, limit: usize) -> Self {
+        self.max_text_items = Some(limit);
         self
     }
 
@@ -4380,21 +4395,57 @@ fn finish_loaded_document(
 /// them all. Some tagged PDFs pack their structure tree into object
 /// streams that inflate to hundreds of MB each from a ~20MB file; lopdf
 /// materializes every object stream eagerly at load, so without a bound one
-/// such document exhausts memory before any of our code runs. lopdf skips an
-/// object stream that would exceed the bound (its objects resolve as
+/// such document exhausts memory before any of our code runs. An object
+/// stream that would exceed the bound is skipped (its objects resolve as
 /// not-found), which the zero-page check in `load_document_from_mem_with_password`
 /// turns into a load error instead of a silently wrong answer.
 pub(crate) const MAX_STREAM_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 
-fn bounded_load_options() -> lopdf::LoadOptions {
-    lopdf::LoadOptions {
-        max_decompressed_size: Some(MAX_STREAM_DECOMPRESSED_BYTES),
-        ..Default::default()
+fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
+    let load = |filter| {
+        Document::load_mem_with_options(
+            buf,
+            lopdf::LoadOptions {
+                password: password.map(str::to_string),
+                filter,
+                max_decompressed_size: Some(MAX_STREAM_DECOMPRESSED_BYTES),
+                ..Default::default()
+            },
+        )
+    };
+    match load(None) {
+        Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
+            load(Some(skip_oversized_object_stream))
+        }
+        result => result,
     }
 }
 
+/// Load filter that leaves out an object stream over the decompression bound.
+fn skip_oversized_object_stream(
+    id: lopdf::ObjectId,
+    object: &mut lopdf::Object,
+) -> Option<(lopdf::ObjectId, lopdf::Object)> {
+    let lopdf::Object::Stream(stream) = object else {
+        return Some((id, object.clone()));
+    };
+    if stream.dict.has_type(b"ObjStm")
+        && matches!(
+            stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES),
+            Err(lopdf::Error::Decompress(
+                lopdf::DecompressError::MemoryLimitExceeded { .. }
+            ))
+        )
+    {
+        return None;
+    }
+    // Streams are never members of an object stream, and for any other object
+    // lopdf only checks that something is returned.
+    Some((id, lopdf::Object::Null))
+}
+
 fn load_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
-    match Document::load_mem_with_options(buf, bounded_load_options()) {
+    match load_bounded(buf, None) {
         // Some encrypted PDFs load structurally but leave their streams
         // encrypted (`is_encrypted()` stays true); reading them yields garbage
         // until we re-load with a password. Others fail load_mem outright with
@@ -4411,15 +4462,9 @@ fn load_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, l
 /// non-empty password was supplied but rejected.
 fn decrypt_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
     let pw = password.unwrap_or("");
-    let with_password = |pw: &str| lopdf::LoadOptions {
-        password: Some(pw.to_string()),
-        ..bounded_load_options()
-    };
-    match Document::load_mem_with_options(buf, with_password(pw)) {
+    match load_bounded(buf, Some(pw)) {
         Ok(doc) => Ok(doc),
-        Err(inner) if !pw.is_empty() => {
-            Document::load_mem_with_options(buf, with_password("")).map_err(|_| inner)
-        }
+        Err(inner) if !pw.is_empty() => load_bounded(buf, Some("")).map_err(|_| inner),
         Err(inner) => Err(inner),
     }
 }
@@ -4656,12 +4701,15 @@ fn process_document(
             &doc,
             &font_cmaps,
             options.page_filter.as_ref(),
+            options.max_text_items,
         );
 
         // For Mixed/template PDFs: if normal extraction produces garbage text
         // (mostly non-alphanumeric), retry with invisible (Tr=3) text included.
         // This unlocks OCR text layers behind scanned images.
-        if pdf_type == PdfType::Mixed {
+        if matches!(result, Err(PdfError::TooManyTextItems(_))) {
+            result
+        } else if pdf_type == PdfType::Mixed {
             if let Ok((ref items, _, _)) = result.as_ref().map(|(e, _, _, _, _)| e) {
                 let sample: String = items
                     .iter()
@@ -4679,6 +4727,7 @@ fn process_document(
                         &doc,
                         &font_cmaps,
                         options.page_filter.as_ref(),
+                        options.max_text_items,
                     )
                 } else {
                     result
@@ -4689,6 +4738,7 @@ fn process_document(
                     &doc,
                     &font_cmaps,
                     options.page_filter.as_ref(),
+                    options.max_text_items,
                 )
             }
         } else {
@@ -4696,11 +4746,14 @@ fn process_document(
         }
     };
 
-    // For Mixed PDFs, extraction failure is non-fatal
-    let extracted = if pdf_type == PdfType::Mixed {
-        extracted.ok()
-    } else {
-        Some(extracted?)
+    // For Mixed PDFs, extraction failure is non-fatal, except over the item limit
+    let extracted = match extracted {
+        Err(error)
+            if pdf_type != PdfType::Mixed || matches!(error, PdfError::TooManyTextItems(_)) =>
+        {
+            return Err(error);
+        }
+        extracted => extracted.ok(),
     };
 
     // Parse structure tree for tagged PDFs (reuses the loaded document)
@@ -6868,6 +6921,9 @@ pub enum PdfError {
     InvalidStructure,
     #[error("Not a PDF: {0}")]
     NotAPdf(String),
+    /// The document went over [`PdfOptions::max_text_items`].
+    #[error("document has more than {0} text items")]
+    TooManyTextItems(usize),
 }
 
 impl From<lopdf::Error> for PdfError {

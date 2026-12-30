@@ -7,6 +7,22 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## [Unreleased]
+
+### Added
+
+- `PdfOptions::max_text_items` (Rust only; the Node, Python and WebAssembly
+  packages do not expose it) fails with `PdfError::TooManyTextItems` when the
+  document, or the pages selected from it, hold more text items than the
+  given limit. Links and form fields count too. Other pages read only for
+  page-number context are left out instead. There is no limit by default.
+
+### Fixed
+
+- A PDF whose cross-reference table points many entries at one offset no
+  longer parses the object there once per entry, which could use gigabytes
+  of memory. This comes from updating `lopdf` to 0.48.0.
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.

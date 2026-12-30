@@ -590,7 +590,7 @@ mod tests {
             "Overprint" => dictionary! { "OP" => true },
             "Stroke" => dictionary! { "LW" => 1 },
             "InvalidSmooth" => dictionary! { "SM" => 2 },
-            "NotFiniteSmooth" => dictionary! { "SM" => Object::Real(f32::NAN) },
+            "NotFiniteSmooth" => dictionary! { "SM" => Object::Real(f64::NAN) },
             "InvalidMode" => dictionary! { "OPM" => 2 },
             "InvalidType" => dictionary! { "Type" => "Other" },
         }};

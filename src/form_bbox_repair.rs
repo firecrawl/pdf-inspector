@@ -79,7 +79,7 @@ fn is_form_with_degenerate_bbox(doc: &Document, object: &Object) -> bool {
         };
         match value {
             Object::Integer(number) => *edge = *number as f64,
-            Object::Real(number) if number.is_finite() => *edge = f64::from(*number),
+            Object::Real(number) if number.is_finite() => *edge = *number,
             _ => return false,
         }
     }
@@ -270,7 +270,7 @@ mod tests {
             Object::Array(vec![
                 Object::Real(0.0),
                 Object::Real(0.0),
-                Object::Real(f32::NAN),
+                Object::Real(f64::NAN),
                 Object::Real(0.0),
             ]),
         );

@@ -781,7 +781,7 @@ fn cid_advance(cid_font_dict: &lopdf::Dictionary, doc: &Document, cid: u16) -> f
 fn object_number(o: &Object) -> Option<f64> {
     match o {
         Object::Integer(n) => Some(*n as f64),
-        Object::Real(n) => Some(f64::from(*n)),
+        Object::Real(n) => Some(*n),
         _ => None,
     }
 }

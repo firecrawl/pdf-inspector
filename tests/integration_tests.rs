@@ -284,6 +284,37 @@ fn make_minimal_text_pdf() -> Vec<u8> {
     )
 }
 
+/// [`make_minimal_text_pdf`] with an object stream of 9 MiB appended in an
+/// incremental update. The page does not need it.
+fn make_pdf_with_oversized_object_stream() -> Vec<u8> {
+    let mut pdf = make_minimal_text_pdf();
+    let text = String::from_utf8_lossy(&pdf).into_owned();
+    let previous_xref = text
+        .rsplit("startxref")
+        .next()
+        .and_then(|tail| tail.split_whitespace().next())
+        .unwrap()
+        .to_string();
+
+    let object_offset = pdf.len();
+    let member = " ".repeat(9 * 1024 * 1024);
+    pdf.extend_from_slice(
+        format!(
+            "99 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length {} >>\nstream\n98 0 {member}\nendstream\nendobj\n",
+            member.len() + 5
+        )
+        .as_bytes(),
+    );
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "xref\n99 1\n{object_offset:010} 00000 n \ntrailer\n<< /Size 100 /Root 1 0 R /Prev {previous_xref} >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
 fn make_digit_run_repro_pdf() -> Vec<u8> {
     let content = r#"BT
 /F1 12 Tf
@@ -2150,38 +2181,13 @@ fn test_pages_needing_ocr_field_accessible() {
 
 #[test]
 fn test_text_pdf_process_result_empty_ocr_pages() {
-    // A minimal valid PDF that is text-based should have empty pages_needing_ocr.
-    // We use a minimal PDF buffer with a text content stream.
-    let pdf_bytes = b"%PDF-1.0
-1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
-2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
-3 0 obj<</Type/Page/MediaBox[0 0 612 792]/Parent 2 0 R/Contents 4 0 R>>endobj
-4 0 obj<</Length 44>>
-stream
-BT /F1 12 Tf 100 700 Td (Hello World) Tj ET
-endstream
-endobj
-xref
-0 5
-0000000000 65535 f
-0000000009 00000 n
-0000000058 00000 n
-0000000115 00000 n
-0000000206 00000 n
-trailer<</Size 5/Root 1 0 R>>
-startxref
-300
-%%EOF";
-    let result = pdf_inspector::process_pdf_mem(pdf_bytes);
-    // The minimal PDF may fail to parse fully, but if it succeeds,
-    // a text-based PDF should have empty pages_needing_ocr.
-    if let Ok(result) = result {
-        assert!(
-            result.pages_needing_ocr.is_empty(),
-            "Text-based PDF should have empty pages_needing_ocr, got: {:?}",
-            result.pages_needing_ocr
-        );
-    }
+    let pdf_bytes = std::fs::read("tests/fixtures/nexo-price-en.pdf").unwrap();
+    let result = pdf_inspector::process_pdf_mem(&pdf_bytes).unwrap();
+    assert!(
+        result.pages_needing_ocr.is_empty(),
+        "Text-based PDF should have empty pages_needing_ocr, got: {:?}",
+        result.pages_needing_ocr
+    );
 }
 
 #[test]
@@ -5249,6 +5255,47 @@ fn test_process_pdf_page_filter_uses_document_wide_folio_context() {
     assert!(markdown.contains("Company report footer"));
     assert!(!markdown.contains("1 Company report footer"), "{markdown}");
     assert!(markdown.contains("Body page 1"));
+    assert!(!markdown.contains("Body page 2"));
+}
+
+#[test]
+fn test_oversized_object_stream_is_skipped_instead_of_failing_the_load() {
+    let markdown =
+        process_pdf_mem_with_options(&make_pdf_with_oversized_object_stream(), PdfOptions::new())
+            .unwrap()
+            .markdown
+            .unwrap();
+    assert!(markdown.contains("Hello World"), "{markdown}");
+}
+
+#[test]
+fn test_max_text_items_fails_a_document_over_the_limit() {
+    let pdf = make_recurring_contextual_folio_pdf();
+    let full = process_pdf_mem_with_options(&pdf, PdfOptions::new()).unwrap();
+
+    let roomy =
+        process_pdf_mem_with_options(&pdf, PdfOptions::new().max_text_items(1_000)).unwrap();
+    assert_eq!(roomy.markdown, full.markdown);
+
+    let error =
+        process_pdf_mem_with_options(&pdf, PdfOptions::new().max_text_items(3)).unwrap_err();
+    assert!(
+        error.to_string().contains("more than 3 text items"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_max_text_items_drops_context_pages_before_selected_pages() {
+    let pdf = make_recurring_contextual_folio_pdf();
+    let options = PdfOptions::new().pages([1]).max_text_items(3);
+    let markdown = process_pdf_mem_with_options(&pdf, options)
+        .unwrap()
+        .markdown
+        .unwrap();
+
+    assert!(markdown.contains("Body page 1"));
+    assert!(markdown.contains("1 Company report footer"), "{markdown}");
     assert!(!markdown.contains("Body page 2"));
 }
 

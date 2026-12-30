@@ -1143,7 +1143,7 @@ fn extract_form_xobject_text_inner(
                                     continue;
                                 }
                                 Object::Real(n) => {
-                                    let n_val = *n;
+                                    let n_val = *n as f32;
                                     let displacement = -n_val / 1000.0 * current_font_size;
                                     // The offset as the thresholds judge it:
                                     // itself, or on a return from a sign placed

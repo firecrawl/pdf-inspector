@@ -121,6 +121,7 @@ impl PositionOptions {
             bold_weight_threshold: self.bold_weight_threshold.clamp(100, 900),
             // The position readers report no CMap coverage.
             cmap_coverage: false,
+            max_text_items: None,
         }
     }
 }
@@ -521,8 +522,15 @@ pub(crate) fn extract_positioned_text_with_folio_context(
     doc: &Document,
     font_cmaps: &FontCMaps,
     page_filter: Option<&HashSet<u32>>,
+    max_text_items: Option<usize>,
 ) -> Result<DocumentExtraction, PdfError> {
-    extract_positioned_text_with_folio_context_impl(doc, font_cmaps, page_filter, false)
+    extract_positioned_text_with_folio_context_impl(
+        doc,
+        font_cmaps,
+        page_filter,
+        false,
+        max_text_items,
+    )
 }
 
 /// Invisible-text variant of [`extract_positioned_text_with_folio_context`].
@@ -530,8 +538,15 @@ pub(crate) fn extract_positioned_text_include_invisible_with_folio_context(
     doc: &Document,
     font_cmaps: &FontCMaps,
     page_filter: Option<&HashSet<u32>>,
+    max_text_items: Option<usize>,
 ) -> Result<DocumentExtraction, PdfError> {
-    extract_positioned_text_with_folio_context_impl(doc, font_cmaps, page_filter, true)
+    extract_positioned_text_with_folio_context_impl(
+        doc,
+        font_cmaps,
+        page_filter,
+        true,
+        max_text_items,
+    )
 }
 
 fn extract_positioned_text_with_folio_context_impl(
@@ -539,12 +554,14 @@ fn extract_positioned_text_with_folio_context_impl(
     font_cmaps: &FontCMaps,
     page_filter: Option<&HashSet<u32>>,
     include_invisible: bool,
+    max_text_items: Option<usize>,
 ) -> Result<DocumentExtraction, PdfError> {
     // The selected pages report their CMap coverage; the context pages
     // gathered below for their folio evidence do not.
     let options = TextExtractionOptions {
         include_invisible,
         cmap_coverage: true,
+        max_text_items,
         ..TextExtractionOptions::default()
     };
     let Some(required_pages) = page_filter else {
@@ -591,23 +608,33 @@ fn extract_positioned_text_with_folio_context_impl(
     // The context pages' items are dropped again once the folios are
     // decided; their fonts' coverage is no part of the selected pages'
     // either, so it is left out here.
+    let context = extract_positioned_text_impl(
+        doc,
+        font_cmaps,
+        Some(&context_pages),
+        TextExtractionOptions {
+            cmap_coverage: false,
+            max_text_items: max_text_items.map(|limit| limit.saturating_sub(selected_items.len())),
+            ..options
+        },
+        Some(required_pages),
+        CoordinateFrame::UserSpace,
+    );
+    // Context over the item limit only costs the cross-page folio evidence.
     let (
         (context_items, context_rects, context_lines),
         context_thresholds,
         context_gid_pages,
         context_rotations,
         _context_coverage,
-    ) = extract_positioned_text_impl(
-        doc,
-        font_cmaps,
-        Some(&context_pages),
-        TextExtractionOptions {
-            cmap_coverage: false,
-            ..options
-        },
-        Some(required_pages),
-        CoordinateFrame::UserSpace,
-    )?;
+    ) = match context {
+        Ok(context) => context,
+        Err(PdfError::TooManyTextItems(_)) => {
+            debug!("skipping cross-page folio context: over the text item limit");
+            Default::default()
+        }
+        Err(error) => return Err(error),
+    };
     selected_items.extend(context_items);
     selected_rects.extend(context_rects);
     selected_lines.extend(context_lines);
@@ -837,6 +864,7 @@ fn extract_positioned_text_impl(
             frame_box.translate_page(&mut items, &mut rects, &mut lines, coords_rotated);
         }
         page_boxes.insert(*page_num, frame_box);
+        options.check_text_items(all_items.len() + items.len())?;
         all_items.extend(items);
         all_rects.extend(rects);
         all_lines.extend(lines);
@@ -864,6 +892,7 @@ fn extract_positioned_text_impl(
             // the same turned shift as the page's items.
             frame_box.translate_items(&mut links, coords_rotated);
         }
+        options.check_text_items(all_items.len() + links.len())?;
         all_items.extend(links);
     }
 
@@ -891,6 +920,7 @@ fn extract_positioned_text_impl(
             item
         })
         .collect();
+    options.check_text_items(all_items.len() + form_items.len())?;
     all_items.extend(form_items);
 
     Ok((
@@ -2512,7 +2542,7 @@ fn merge_text_items_with_clips(
 pub(crate) fn get_number(obj: &Object) -> Option<f32> {
     match obj {
         Object::Integer(i) => Some(*i as f32),
-        Object::Real(r) => Some(*r),
+        Object::Real(r) => Some(*r as f32),
         _ => None,
     }
 }
