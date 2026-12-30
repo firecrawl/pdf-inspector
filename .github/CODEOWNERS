@@ -1,0 +1,10 @@
+# Generated from firecrawl/service-catalog by bun run codeowners. Edit the catalog, not this file.
+
+/CODEOWNERS @firecrawl/review-control
+/cubic.yaml @firecrawl/review-control
+/.github/CODEOWNERS @firecrawl/review-control
+/docs/CODEOWNERS @firecrawl/review-control
+/.github/actions/ @firecrawl/review-control
+/.github/rulesets/ @firecrawl/review-control
+/.github/scripts/ @firecrawl/review-control
+/.github/workflows/ @firecrawl/review-control
