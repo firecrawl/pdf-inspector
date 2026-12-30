@@ -11062,3 +11062,116 @@ fn test_renumbered_subset_whose_program_reads_the_renumbered_codes_is_remapped()
     );
     assert_eq!(read, ["(2)(4)"]);
 }
+
+#[test]
+fn test_type3_distiller_differences_with_code_below_32_keeps_all_text() {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut codes: Vec<i64> = vec![11, 12, 13, 14];
+    codes.extend(65..=90);
+    codes.extend(97..=122);
+    let b36 = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let b36_name = |c: i64| -> Vec<u8> {
+        let n = (c + 360) as usize;
+        vec![b36[n / 36], b36[n % 36]]
+    };
+
+    let mut doc = Document::with_version("1.4");
+    let glyph_id = doc.add_object(Stream::new(
+        dictionary! {},
+        b"50 0 0 -66 45 0 d1 5 -66 40 66 re f".to_vec(),
+    ));
+    let mut char_procs = dictionary! {};
+    let mut diffs: Vec<Object> = Vec::new();
+    for &c in &codes {
+        let name = b36_name(c);
+        char_procs.set(name.clone(), Object::Reference(glyph_id));
+        diffs.push(Object::Integer(c));
+        diffs.push(Object::Name(name));
+    }
+    let widths: Vec<Object> = (11..=122)
+        .map(|c| Object::Integer(if codes.contains(&c) { 50 } else { 0 }))
+        .collect();
+    let char_procs_id = doc.add_object(char_procs);
+    let enc_id = doc.add_object(dictionary! {
+        "Type" => "Encoding",
+        "Differences" => Object::Array(diffs),
+    });
+    let f1_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => vec![(-5).into(), (-25).into(), 40.into(), 66.into()],
+        "FontMatrix" => vec![1.into(), 0.into(), 0.into(), (-1).into(), 0.into(), 0.into()],
+        "CharProcs" => Object::Reference(char_procs_id),
+        "Encoding" => Object::Reference(enc_id),
+        "FirstChar" => 11,
+        "LastChar" => 122,
+        "Widths" => Object::Array(widths),
+    });
+    let f2_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let content = b"BT /F1 1 Tf 0.12 0 0 -0.12 72 720 Tm \
+        [(Bayesian) -27000 (networks) -27000 (in) -27000 (philosophy)] TJ \
+        0 160 Td [(There) -27000 (is) -27000 (a) -27000 (long) -27000 (philosophical) -27000 (tradition) -27000 (in) -27000 (arti\x0ccial) -27000 (intelligence)] TJ \
+        ET BT /F2 12 Tf 1 0 0 1 72 600 Tm (A second line in Helvetica, read as usual.) Tj ET";
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! {
+                "F1" => Object::Reference(f1_id),
+                "F2" => Object::Reference(f2_id),
+            }
+        },
+        "Contents" => Object::Reference(content_id),
+    });
+    let pages_id = doc.add_object(dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![Object::Reference(page_id)],
+        "Count" => 1,
+    });
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    });
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).expect("save pdf");
+
+    let pages = extract_pages_markdown_mem(&bytes, None).expect("extract_pages_markdown_mem");
+    assert_eq!(pages.pages.len(), 1);
+    assert!(!pages.pages[0].needs_ocr, "pages[0]={:?}", pages.pages[0]);
+    assert!(
+        pages.pages[0]
+            .markdown
+            .contains("Bayesian networks in philosophy"),
+        "markdown={:?}",
+        pages.pages[0].markdown
+    );
+    assert!(
+        pages.pages[0]
+            .markdown
+            .contains("A second line in Helvetica, read as usual."),
+        "markdown={:?}",
+        pages.pages[0].markdown
+    );
+
+    let full = process_pdf_mem(&bytes).expect("process_pdf_mem");
+    assert!(
+        full.pages_needing_ocr.is_empty(),
+        "pages_needing_ocr={:?}",
+        full.pages_needing_ocr
+    );
+    assert!(
+        full.markdown
+            .as_deref()
+            .is_some_and(|md| md.contains("Bayesian networks in philosophy")),
+        "markdown={:?}",
+        full.markdown
+    );
+}
