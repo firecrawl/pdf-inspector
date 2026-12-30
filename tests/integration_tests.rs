@@ -11153,6 +11153,16 @@ fn test_type3_distiller_differences_with_code_below_32_keeps_all_text() {
         "markdown={:?}",
         pages.pages[0].markdown
     );
+    // Code 12 is the "fi" ligature of the original TeX font. Its name says
+    // nothing about that, so the glyph is still lost; the rest of its line
+    // must survive.
+    assert!(
+        pages.pages[0]
+            .markdown
+            .contains("There is a long philosophical tradition in articial intelligence"),
+        "markdown={:?}",
+        pages.pages[0].markdown
+    );
     assert!(
         pages.pages[0]
             .markdown
