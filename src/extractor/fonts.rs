@@ -917,6 +917,9 @@ pub(crate) fn build_font_encodings(
         // A Type3 font's Differences name its glyph procedures: a numbered
         // name there (`g10`) labels a procedure and indexes nothing, so the
         // glyph-index reading below is for fonts with a glyph table only.
+        // Nor does a name that reads as nothing say which glyph its code
+        // is, so such a code is not held back from the single-byte reading,
+        // even when another name happens to be in the glyph list (`AE`).
         let type3 = font_dict
             .get(b"Subtype")
             .ok()
@@ -924,7 +927,9 @@ pub(crate) fn build_font_encodings(
             .is_some_and(|n| n == b"Type3");
         if let Some(result) = parse_font_encoding(doc, font_dict) {
             base = result.base;
-            named_codes = result.named_codes.clone();
+            if !type3 {
+                named_codes = result.named_codes.clone();
+            }
             sequences = result.sequences.clone();
             // Names that are glyph indexes (`g12`, `glyph12`, `index12`)
             // say nothing by themselves; the embedded font program says
@@ -6853,6 +6858,86 @@ end",
                 build_font_encodings(&doc, &fonts, &cmaps, &mut FontStyleCache::new());
             assert_eq!(has_gid_fonts, expected);
         }
+    }
+
+    #[test]
+    fn type3_opaque_differences_with_control_code_keep_text_decoding() {
+        // Distiller writes Type3 CharProc keys like /AB, /AC, /AD, /AE for
+        // codes 11..=14 and /BT, /CP, ... for ASCII letters. /AE happens to
+        // match the Adobe Glyph List, which gives the font an encoding; the
+        // opaque procedure names on the other codes must not suppress their
+        // single-byte or base-encoding readings.
+        let mut diffs = vec![
+            11.into(),
+            Object::Name(b"AB".to_vec()),
+            Object::Name(b"AC".to_vec()),
+            Object::Name(b"AD".to_vec()),
+            Object::Name(b"AE".to_vec()),
+            65.into(),
+        ];
+        let b36 = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let b36_name = |code: usize| vec![b36[(code + 360) / 36], b36[(code + 360) % 36]];
+        for code in 65usize..=90 {
+            diffs.push(Object::Name(b36_name(code)));
+        }
+        diffs.push(97.into());
+        for code in 97usize..=122 {
+            diffs.push(Object::Name(b36_name(code)));
+        }
+
+        let decode_with =
+            |subtype: &str, base: Option<&str>| -> (std::collections::HashSet<u8>, String) {
+                let doc = Document::with_version("1.4");
+                let mut enc = dictionary! {
+                    "Type" => "Encoding",
+                    "Differences" => Object::Array(diffs.clone()),
+                };
+                if let Some(base_name) = base {
+                    enc.set("BaseEncoding", base_name);
+                }
+                let font_dict = dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => subtype,
+                    "Encoding" => enc,
+                };
+                let fonts = std::collections::BTreeMap::from([(b"F1".to_vec(), &font_dict)]);
+                let (encodings, has_gid_fonts) = build_font_encodings(
+                    &doc,
+                    &fonts,
+                    &FontCMaps::from_doc(&doc),
+                    &mut FontStyleCache::new(),
+                );
+                assert!(!has_gid_fonts);
+                let named_codes = encodings.get("F1").expect("encoding").named_codes.clone();
+                let mut font_widths: PageFontWidths = HashMap::new();
+                font_widths.insert("F1".to_string(), make_font_info(&[], 50, false));
+                let obj = Object::String(b"Bayesian".to_vec(), lopdf::StringFormat::Literal);
+                let (text, _) = extract_text_from_operand(
+                    &obj,
+                    "F1",
+                    None,
+                    &FontCMaps::default(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &encodings,
+                    &HashMap::new(),
+                    &mut CMapDecisionCache::new(),
+                    &font_widths,
+                    &font_kinds("F1", false),
+                )
+                .expect("decoded");
+                (named_codes, text)
+            };
+
+        for base in [None, Some("WinAnsiEncoding")] {
+            let (named_codes, text) = decode_with("Type3", base);
+            assert!(named_codes.is_empty(), "base={base:?}");
+            assert_eq!(text, "Bayesian", "base={base:?}");
+        }
+
+        let (type1_named_codes, type1_text) = decode_with("Type1", Some("WinAnsiEncoding"));
+        assert!(type1_named_codes.contains(&65));
+        assert!(type1_text.is_empty(), "type1_text={type1_text:?}");
     }
 
     #[test]
