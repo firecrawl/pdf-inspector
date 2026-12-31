@@ -26,6 +26,11 @@ version and date. Earlier releases are described in their
   the fields of map features, is no longer loaded unless the document's page
   tree is damaged. Nothing read it, and it could take more than 1 GB of
   memory.
+- The structure tree of a tagged PDF with more than 300,000 objects is no
+  longer loaded unless the document's page tree is damaged. It could take
+  more than 1 GB of memory. Headings and tables of such a document come from
+  its layout, as in an untagged PDF, and `extract_structure_elements` returns
+  an empty list for it.
 
 ## [1.27.2] - 2026-12-03
 
