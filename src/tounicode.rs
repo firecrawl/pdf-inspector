@@ -3680,24 +3680,25 @@ impl FontCMaps {
         }
     }
 
-    /// Recursively collect font CMaps from XObjects in a resource dictionary.
+    /// Collect font CMaps from the Form XObjects in a resource dictionary and
+    /// the forms nested in their own resources, each form before the ones it
+    /// holds. Keeps its own stack, so nesting depth costs no call stack.
     fn walk_xobject_fonts(
         resources: &lopdf::Dictionary,
         doc: &Document,
         by_obj_num: &mut HashMap<u32, CMapEntry>,
         visited: &mut HashSet<ObjectId>,
     ) {
-        let xobject_dict = match resources.get(b"XObject") {
-            Ok(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_dict).ok(),
-            Ok(Object::Dictionary(dict)) => Some(dict),
-            _ => None,
-        };
-        let xobject_dict = match xobject_dict {
-            Some(d) => d,
-            None => return,
-        };
+        let mut pending: Vec<_> = Self::xobject_dict(resources, doc)
+            .map(lopdf::Dictionary::iter)
+            .into_iter()
+            .collect();
 
-        for (_name, value) in xobject_dict.iter() {
+        while let Some(xobjects) = pending.last_mut() {
+            let Some((_name, value)) = xobjects.next() else {
+                pending.pop();
+                continue;
+            };
             let id = match value {
                 Object::Reference(id) => *id,
                 _ => continue,
@@ -3739,9 +3740,21 @@ impl FontCMaps {
                     }
                     Self::collect_cmaps_from_fonts(&fonts, doc, by_obj_num);
                 }
-                // Recurse into nested XObjects
-                Self::walk_xobject_fonts(form_resources, doc, by_obj_num, visited);
+                pending
+                    .extend(Self::xobject_dict(form_resources, doc).map(lopdf::Dictionary::iter));
             }
+        }
+    }
+
+    /// The `/XObject` dictionary of a resource dictionary, direct or by reference.
+    fn xobject_dict<'a>(
+        resources: &'a lopdf::Dictionary,
+        doc: &'a Document,
+    ) -> Option<&'a lopdf::Dictionary> {
+        match resources.get(b"XObject") {
+            Ok(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_dict).ok(),
+            Ok(Object::Dictionary(dict)) => Some(dict),
+            _ => None,
         }
     }
 
@@ -3784,6 +3797,50 @@ fn build_fallback_cmap_for_simple(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fonts_of_forms_nested_in_forms_are_collected() {
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::new();
+        let mut cmap_ids = Vec::new();
+        let mut resources = dictionary! {};
+        for code in 1..=8u8 {
+            let cmap = format!("1 beginbfchar\n<{code:02X}> <0041>\nendbfchar\n");
+            let cmap_id = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+            cmap_ids.push(cmap_id);
+            resources.set(
+                "Font",
+                dictionary! {
+                    "F1" => dictionary! {
+                        "Type" => "Font",
+                        "Subtype" => "Type1",
+                        "BaseFont" => "Helvetica",
+                        "ToUnicode" => Object::Reference(cmap_id),
+                    },
+                },
+            );
+            let form_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "Resources" => resources,
+                },
+                Vec::new(),
+            ));
+            resources = dictionary! {
+                "XObject" => dictionary! { "X0" => Object::Reference(form_id) },
+            };
+        }
+
+        let mut by_obj_num = HashMap::new();
+        FontCMaps::walk_xobject_fonts(&resources, &doc, &mut by_obj_num, &mut HashSet::new());
+
+        for (id, _) in cmap_ids {
+            assert!(by_obj_num.contains_key(&id), "ToUnicode {id} is missing");
+        }
+        assert_eq!(by_obj_num.len(), 8);
+    }
 
     #[test]
     fn builtin_cmaps_are_embedded_in_the_binary() {
