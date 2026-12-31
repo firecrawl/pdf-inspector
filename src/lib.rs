@@ -4373,7 +4373,7 @@ fn finish_loaded_document(
     if missing > 1000 && missing.saturating_mul(64) > expected {
         log::warn!(
             "loaded {loaded} of {expected} xref object slots; the rest are free \
-             xref entries or object streams skipped over the \
+             xref entries, user properties, or object streams skipped over the \
              {MAX_STREAM_DECOMPRESSED_BYTES}-byte decompression bound, and will \
              resolve as not-found"
         );
@@ -4413,35 +4413,64 @@ fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::E
             },
         )
     };
-    match load(None) {
+    match load(Some(skip_user_properties)) {
         Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
-            load(Some(skip_oversized_object_stream))
+            load(Some(skip_user_properties_and_oversized_object_streams))
+        }
+        // lopdf rebuilds a damaged page tree only when it loads without a
+        // filter.
+        Ok(doc) if doc.get_pages().is_empty() => {
+            drop(doc);
+            load(None)
         }
         result => result,
     }
 }
 
-/// Load filter that leaves out an object stream over the decompression bound.
-fn skip_oversized_object_stream(
+/// Load filter that leaves out `/UserProperties` attribute objects: data an
+/// authoring tool attached to the structure tree, such as the fields of a map
+/// feature. Nothing here reads them, and a tagged map or drawing can hold
+/// millions of values.
+fn skip_user_properties(
     id: lopdf::ObjectId,
     object: &mut lopdf::Object,
 ) -> Option<(lopdf::ObjectId, lopdf::Object)> {
-    let lopdf::Object::Stream(stream) = object else {
-        return Some((id, object.clone()));
-    };
-    if stream.dict.has_type(b"ObjStm")
-        && matches!(
-            stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES),
-            Err(lopdf::Error::Decompress(
-                lopdf::DecompressError::MemoryLimitExceeded { .. }
-            ))
-        )
-    {
-        return None;
+    match object {
+        lopdf::Object::Dictionary(dict)
+            if dict
+                .get(b"O")
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|owner| owner == b"UserProperties") =>
+        {
+            None
+        }
+        // lopdf keeps its own copy of every object it reads directly, which
+        // all streams are, and only checks that something is returned. It uses
+        // the returned object only for members of an object stream.
+        lopdf::Object::Stream(_) => Some((id, lopdf::Object::Null)),
+        _ => Some((id, object.clone())),
     }
-    // Streams are never members of an object stream, and for any other object
-    // lopdf only checks that something is returned.
-    Some((id, lopdf::Object::Null))
+}
+
+/// [`skip_user_properties`] that also leaves out an object stream over the
+/// decompression bound.
+fn skip_user_properties_and_oversized_object_streams(
+    id: lopdf::ObjectId,
+    object: &mut lopdf::Object,
+) -> Option<(lopdf::ObjectId, lopdf::Object)> {
+    if let lopdf::Object::Stream(stream) = object {
+        if stream.dict.has_type(b"ObjStm")
+            && matches!(
+                stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES),
+                Err(lopdf::Error::Decompress(
+                    lopdf::DecompressError::MemoryLimitExceeded { .. }
+                ))
+            )
+        {
+            return None;
+        }
+    }
+    skip_user_properties(id, object)
 }
 
 fn load_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
@@ -7173,6 +7202,95 @@ pub(crate) fn validate_pdf_file<P: AsRef<Path>>(path: P) -> Result<(), PdfError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-page document whose structure element carries user properties,
+    /// and the ids of those properties and of the page tree.
+    fn document_with_user_properties() -> (Document, lopdf::ObjectId, lopdf::ObjectId) {
+        use lopdf::dictionary;
+
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let contents = doc.add_object(lopdf::Stream::new(dictionary! {}, b"BT ET".to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "Contents" => contents,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.set_object(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+        );
+        let property = dictionary! {
+            "N" => lopdf::Object::string_literal("status"),
+            "V" => lopdf::Object::string_literal("open"),
+        };
+        let user_properties = doc.add_object(dictionary! {
+            "O" => "UserProperties",
+            "P" => vec![property.into()],
+        });
+        let layout = doc.add_object(dictionary! { "O" => "Layout", "Placement" => "Block" });
+        let element = doc.add_object(dictionary! {
+            "S" => "P",
+            "A" => vec![user_properties.into(), layout.into()],
+        });
+        let tree = doc.add_object(dictionary! { "Type" => "StructTreeRoot", "K" => element });
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "StructTreeRoot" => tree,
+        });
+        doc.trailer.set("Root", catalog);
+        (doc, user_properties, pages)
+    }
+
+    #[test]
+    fn loading_leaves_out_user_properties_only() {
+        let (mut doc, user_properties, _) = document_with_user_properties();
+        let (mut plain, mut packed) = (Vec::new(), Vec::new());
+        doc.save_to(&mut plain).unwrap();
+        doc.save_modern(&mut packed).unwrap();
+        assert!(packed.windows(7).any(|window| window == b"/ObjStm"));
+
+        for bytes in [plain, packed] {
+            let (loaded, page_count) = load_document_from_mem(&bytes).unwrap();
+            assert_eq!(page_count, 1);
+            assert!(!loaded.objects.contains_key(&user_properties));
+            for (id, object) in doc.objects.iter().filter(|(id, _)| **id != user_properties) {
+                let kept = loaded.get_object(*id).unwrap();
+                match object.as_stream() {
+                    Ok(stream) => assert_eq!(kept.as_stream().unwrap().content, stream.content),
+                    Err(_) => assert_eq!(kept, object),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loading_still_rebuilds_a_damaged_page_tree() {
+        let (mut doc, _, pages) = document_with_user_properties();
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        // Point the page tree's cross-reference entry inside its own object,
+        // where nothing can be read.
+        let at = |needle: &str| {
+            bytes
+                .windows(needle.len())
+                .position(|window| window == needle.as_bytes())
+                .unwrap()
+        };
+        let object = at(&format!("\n{} 0 obj", pages.0)) + 1;
+        let entry = at(&format!("{object:010} 00000 n"));
+        let inside = format!("{:010}", object + 12);
+        bytes[entry..entry + 10].copy_from_slice(inside.as_bytes());
+
+        let filtered = lopdf::LoadOptions::with_filter(skip_user_properties);
+        let filtered = Document::load_mem_with_options(&bytes, filtered).unwrap();
+        assert!(filtered.get_pages().is_empty());
+        let (_, page_count) = load_document_from_mem(&bytes).unwrap();
+        assert_eq!(page_count, 1);
+    }
     use crate::types::ItemType;
 
     #[test]
