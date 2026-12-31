@@ -1109,8 +1109,8 @@ pub struct StructureElement {
 /// Parses `/StructTreeRoot` (when present) and returns one entry per
 /// marked-content reference, resolved to its 1-indexed page, MCID, and
 /// structure type name. Returns an empty list when the PDF is not tagged, or
-/// has more than 300,000 objects, in which case its structure tree is not
-/// loaded.
+/// has more than 300,000 objects. The structure tree of such a document is
+/// loaded only when its page tree is damaged.
 ///
 /// Pass `Some(&[...])` with 1-indexed page numbers (matching
 /// [`TextItem::page`]) to restrict output to those pages; pass `None` for

@@ -1319,7 +1319,8 @@ fn extract_pages_markdown_bytes(
 /// entry per marked-content reference, resolved to its 1-indexed page,
 /// MCID, and structure type name ("H1".."H6", "P", "Table", ...). Returns
 /// an empty list when the PDF is not tagged, or has more than 300,000
-/// objects, in which case its structure tree is not loaded.
+/// objects. The structure tree of such a document is loaded only when its
+/// page tree is damaged.
 ///
 /// Join (page, mcid) against the page/mcid attributes from
 /// [`extract_text_with_positions`] to attach heading levels and other
