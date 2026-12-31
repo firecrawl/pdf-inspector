@@ -4444,8 +4444,9 @@ fn skip_user_properties(
         {
             None
         }
-        // Streams are never members of an object stream, and for any other
-        // object lopdf only checks that something is returned.
+        // lopdf keeps its own copy of every object it reads directly, which
+        // all streams are, and only checks that something is returned. It uses
+        // the returned object only for members of an object stream.
         lopdf::Object::Stream(_) => Some((id, lopdf::Object::Null)),
         _ => Some((id, object.clone())),
     }
@@ -7209,9 +7210,11 @@ mod tests {
 
         let mut doc = Document::with_version("1.7");
         let pages = doc.new_object_id();
+        let contents = doc.add_object(lopdf::Stream::new(dictionary! {}, b"BT ET".to_vec()));
         let page = doc.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages,
+            "Contents" => contents,
             "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
         });
         doc.set_object(
@@ -7253,8 +7256,12 @@ mod tests {
             let (loaded, page_count) = load_document_from_mem(&bytes).unwrap();
             assert_eq!(page_count, 1);
             assert!(!loaded.objects.contains_key(&user_properties));
-            for id in doc.objects.keys().filter(|id| **id != user_properties) {
-                assert!(loaded.objects.contains_key(id), "{id:?}");
+            for (id, object) in doc.objects.iter().filter(|(id, _)| **id != user_properties) {
+                let kept = loaded.get_object(*id).unwrap();
+                match object.as_stream() {
+                    Ok(stream) => assert_eq!(kept.as_stream().unwrap().content, stream.content),
+                    Err(_) => assert_eq!(kept, object),
+                }
             }
         }
     }
