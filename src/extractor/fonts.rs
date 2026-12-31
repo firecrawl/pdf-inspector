@@ -590,7 +590,14 @@ pub(crate) fn parse_simple_font_widths(
     // If space width wasn't found in the table, estimate from font metrics.
     // The default of 250 is calibrated for standard 1000-unit fonts (units_scale=0.001).
     // For Type3 fonts with different coordinate systems, use average glyph width instead.
-    if space_width == 0 {
+    // A space width that is only the filler written for codes the subset has
+    // no glyph for, or the width at code 32 of a subset whose glyph list has
+    // no space, counts as not found: see `is_filler_width` and
+    // `charset_lacks_space`.
+    if space_width == 0
+        || is_filler_width(&widths, space_width)
+        || charset_lacks_space(doc, font_dict)
+    {
         if !widths.is_empty() && (units_scale - 0.001).abs() > 0.0005 {
             // Non-standard scale: estimate space as ~45% of average glyph width
             let sum: u32 = widths.values().map(|&w| w as u32).sum();
@@ -609,6 +616,62 @@ pub(crate) fn parse_simple_font_widths(
         units_scale,
         wmode: 0,
     })
+}
+
+/// Whether `width`, the `Widths` entry at the space code, is the filler some
+/// producers write for every code a subset font has no glyph for, rather
+/// than the width of a space glyph.
+///
+/// Subsetting tools that fill the unused slots of `Widths` with one value
+/// (e.g. 653 for Source Sans Pro, 500 for Myriad and Minion, against real
+/// spaces near 200) leave that value at code 32 when the subset carries no
+/// space glyph: the producer then draws word gaps as `TJ` offsets. Read as a
+/// space width, the filler puts the word-gap threshold (0.4 of it) above the
+/// gaps of tightly justified lines, and every such line comes out as one
+/// fused word.
+///
+/// The filler is the most common width, shared by a large part of the table,
+/// in a proportional font. A monospace font, where every glyph and the space
+/// share one width, has few other widths and is left alone.
+pub(crate) fn is_filler_width(widths: &HashMap<u16, u16>, width: u16) -> bool {
+    const MIN_SHARED: usize = 16;
+    const MIN_OTHER_WIDTHS: usize = 8;
+    let mut counts: HashMap<u16, usize> = HashMap::new();
+    for &w in widths.values() {
+        *counts.entry(w).or_insert(0) += 1;
+    }
+    let shared = counts.get(&width).copied().unwrap_or(0);
+    let is_mode = counts.iter().all(|(&w, &n)| w == width || n < shared);
+    is_mode && shared >= MIN_SHARED && shared * 4 >= widths.len() && counts.len() > MIN_OTHER_WIDTHS
+}
+
+/// Whether the font's descriptor lists the glyphs of its subset (`/CharSet`,
+/// Type 1) and `space` is not among them. Such a subset has no space glyph:
+/// the producer draws word gaps as offsets, and the `Widths` entry at code
+/// 32 is whatever it wrote for an unused slot, not a space width.
+pub(crate) fn charset_lacks_space(doc: &Document, font_dict: &lopdf::Dictionary) -> bool {
+    let Some(descriptor) = font_dict
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|o| resolve_dict(doc, o))
+    else {
+        return false;
+    };
+    let charset = match descriptor.get(b"CharSet") {
+        Ok(Object::String(bytes, _)) => bytes.clone(),
+        Ok(Object::Reference(r)) => match doc.get_object(*r) {
+            Ok(Object::String(bytes, _)) => bytes.clone(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let names = String::from_utf8_lossy(&charset);
+    let mut names = names
+        .split('/')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .peekable();
+    names.peek().is_some() && !names.any(|n| n == "space")
 }
 
 /// Parse widths for Type0 (composite/CID) fonts
