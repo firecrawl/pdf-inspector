@@ -11062,3 +11062,105 @@ fn test_renumbered_subset_whose_program_reads_the_renumbered_codes_is_remapped()
     );
     assert_eq!(read, ["(2)(4)"]);
 }
+
+/// A one-page PDF drawing `count` small transparency-group Forms, each
+/// `/Resources` pointing at the one dictionary the page uses, which lists
+/// every form: how LibreOffice writes a tiled, semi-transparent bitmap fill.
+fn make_pdf_with_forms_sharing_page_resources(count: usize) -> Vec<u8> {
+    const RESOURCES: usize = 3;
+    const FIRST_FORM: usize = 5;
+    let mut objects: Vec<(usize, Vec<u8>)> = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Count 1 /Kids [4 0 R] >>".to_vec()),
+    ];
+    let names: Vec<String> = (0..count)
+        .map(|i| format!("/Tr{i} {} 0 R", FIRST_FORM + i))
+        .collect();
+    objects.push((
+        RESOURCES,
+        format!("<< /XObject << {} >> >>", names.join(" ")).into_bytes(),
+    ));
+    let content: Vec<String> = (0..count).map(|i| format!("/Tr{i} Do")).collect();
+    let content = content.join(" ");
+    objects.push((
+        4,
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 720 540] \
+             /Resources {RESOURCES} 0 R /Contents {} 0 R >>",
+            FIRST_FORM + count
+        )
+        .into_bytes(),
+    ));
+    for i in 0..count {
+        let (x, y) = ((i % 71) as f64 * 10.1, 530.0 - (i / 71) as f64 * 6.3);
+        let path = format!(
+            "1 1 1 rg {x:.3} {y:.3} m {:.3} {y:.3} l {:.3} {:.3} l h f",
+            x + 2.0,
+            x + 1.0,
+            y + 2.0
+        );
+        objects.push((
+            FIRST_FORM + i,
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [{x:.3} {y:.3} {:.3} {:.3}] \
+                 /Resources {RESOURCES} 0 R \
+                 /Group << /S /Transparency /CS /DeviceRGB /K true >> /Length {} >>\n\
+                 stream\n{path}\nendstream",
+                x + 10.1,
+                y + 6.3,
+                path.len()
+            )
+            .into_bytes(),
+        ));
+    }
+    objects.push((
+        FIRST_FORM + count,
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+        .into_bytes(),
+    ));
+
+    objects.sort_by_key(|(number, _)| *number);
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (number, body) in &objects {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// Forms that share the page's `/Resources` — each form's resources
+/// listing every other form — are walked once, not once per form: the
+/// walk's time grows with the number of forms, not with its square.
+/// Detecting a page of 20,000 such forms took minutes before.
+#[test]
+fn test_forms_sharing_the_page_resources_are_walked_once() {
+    let buf = make_pdf_with_forms_sharing_page_resources(20_000);
+    let started = std::time::Instant::now();
+    let detected = detect_pdf_type_mem(&buf).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(detected.page_count, 1);
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "detecting a page of forms sharing one /Resources took {elapsed:?}"
+    );
+}

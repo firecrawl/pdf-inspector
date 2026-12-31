@@ -1959,6 +1959,38 @@ fn used_fonts_have_decodable_text(
     false
 }
 
+/// The resource dictionaries a Form XObject walk has queued, each with the
+/// shallowest depth it was queued at. Forms commonly share one `/Resources`
+/// dictionary (LibreOffice writes a page's tiles that way), so every form
+/// of a page names the same dictionary, which lists every form: queuing it
+/// again per form makes the walk quadratic in the number of forms. A
+/// dictionary already queued at this depth or a shallower one has nothing
+/// left to find: every entry it binds has been visited at that depth or a
+/// shallower one.
+#[derive(Default)]
+struct QueuedResources {
+    depths: HashMap<*const lopdf::Dictionary, u8>,
+}
+
+impl QueuedResources {
+    /// Whether `resources` is to be queued at `depth`, noting it as queued.
+    fn admit(&mut self, resources: &lopdf::Dictionary, depth: u8) -> bool {
+        match self.depths.entry(std::ptr::from_ref(resources)) {
+            std::collections::hash_map::Entry::Occupied(mut queued) => {
+                if *queued.get() <= depth {
+                    return false;
+                }
+                queued.insert(depth);
+                true
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(depth);
+                true
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_xobjects_in_resources<'a>(
     doc: &'a Document,
@@ -1973,6 +2005,8 @@ fn scan_xobjects_in_resources<'a>(
 ) -> ContentCounts {
     let mut counts = ContentCounts::default();
     let mut pending = VecDeque::from([(resources, 0u8)]);
+    let mut queued = QueuedResources::default();
+    queued.admit(resources, 0);
 
     while let Some((current_resources, depth)) = pending.pop_front() {
         let xobjects = match current_resources.get(b"XObject").ok() {
@@ -2075,7 +2109,9 @@ fn scan_xobjects_in_resources<'a>(
                         // skipping deeper Form XObjects. Re-visiting at a shallower depth
                         // re-expands nested forms without recounting this form's own stream
                         // or images.
-                        pending.push_back((res, depth + 1));
+                        if queued.admit(res, depth + 1) {
+                            pending.push_back((res, depth + 1));
+                        }
                     }
                 }
                 Some(b"Image") => {
@@ -2515,6 +2551,8 @@ fn collect_images_from_resources<'a>(
     visited: &mut HashMap<ObjectId, u8>,
 ) {
     let mut pending = VecDeque::from([(resources, 0u8)]);
+    let mut queued = QueuedResources::default();
+    queued.admit(resources, 0);
 
     while let Some((current_resources, depth)) = pending.pop_front() {
         let Ok(xobject) = current_resources.get(b"XObject") else {
@@ -2593,7 +2631,9 @@ fn collect_images_from_resources<'a>(
                         _ => None,
                     };
                     if let Some(form_res) = form_res_dict {
-                        pending.push_back((form_res, depth + 1));
+                        if queued.admit(form_res, depth + 1) {
+                            pending.push_back((form_res, depth + 1));
+                        }
                     }
                 }
             } else {
