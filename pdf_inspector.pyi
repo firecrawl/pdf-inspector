@@ -427,7 +427,9 @@ def extract_structure_elements(path: str, pages: Optional[list[int]] = None) -> 
 
     Returns one entry per marked-content reference, resolved to its 1-indexed
     page, MCID, and structure type name ("H1".."H6", "P", "Table", ...), sorted
-    by (page, mcid). Returns an empty list when the PDF is not tagged.
+    by (page, mcid). Returns an empty list when the PDF is not tagged, or has
+    more than 300,000 objects. The structure tree of such a document is loaded
+    only when its page tree is damaged.
 
     Args:
         path: Path to the PDF file.

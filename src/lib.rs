@@ -1108,7 +1108,9 @@ pub struct StructureElement {
 ///
 /// Parses `/StructTreeRoot` (when present) and returns one entry per
 /// marked-content reference, resolved to its 1-indexed page, MCID, and
-/// structure type name. Returns an empty list when the PDF is not tagged.
+/// structure type name. Returns an empty list when the PDF is not tagged, or
+/// has more than 300,000 objects. The structure tree of such a document is
+/// loaded only when its page tree is damaged.
 ///
 /// Pass `Some(&[...])` with 1-indexed page numbers (matching
 /// [`TextItem::page`]) to restrict output to those pages; pass `None` for
@@ -4373,7 +4375,8 @@ fn finish_loaded_document(
     if missing > 1000 && missing.saturating_mul(64) > expected {
         log::warn!(
             "loaded {loaded} of {expected} xref object slots; the rest are free \
-             xref entries, user properties, or object streams skipped over the \
+             xref entries, user properties, the structure tree of a very large \
+             document, or object streams skipped over the \
              {MAX_STREAM_DECOMPRESSED_BYTES}-byte decompression bound, and will \
              resolve as not-found"
         );
@@ -4401,6 +4404,12 @@ fn finish_loaded_document(
 /// turns into a load error instead of a silently wrong answer.
 pub(crate) const MAX_STREAM_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 
+/// Objects a document may have and still be loaded with its structure tree.
+/// Each object costs about 2 KB in memory, and in a long document nearly all
+/// of them can be structure elements. Above this, headings and tables come
+/// from the layout, as in an untagged document.
+const MAX_OBJECTS_WITH_STRUCTURE_TREE: usize = 300_000;
+
 fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
     let load = |filter| {
         Document::load_mem_with_options(
@@ -4413,9 +4422,25 @@ fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::E
             },
         )
     };
-    match load(Some(skip_user_properties)) {
+    // A filter that keeps nothing reads the cross-reference table without
+    // expanding any object stream.
+    let objects = load(Some(|_, _| None)).map_or(0, |doc| {
+        let entries = doc.reference_table.entries.values();
+        entries.filter(|entry| is_in_use(entry)).count()
+    });
+    let filtered = if objects > MAX_OBJECTS_WITH_STRUCTURE_TREE {
+        log::warn!("leaving out the structure tree of a document with {objects} objects");
+        load(Some(skip_structure_tree))
+    } else {
+        load(Some(skip_user_properties))
+    };
+    match filtered {
         Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
-            load(Some(skip_user_properties_and_oversized_object_streams))
+            load(Some(if objects > MAX_OBJECTS_WITH_STRUCTURE_TREE {
+                skip_structure_tree_and_oversized_object_streams
+            } else {
+                skip_user_properties_and_oversized_object_streams
+            }))
         }
         // lopdf rebuilds a damaged page tree only when it loads without a
         // filter.
@@ -4425,6 +4450,14 @@ fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::E
         }
         result => result,
     }
+}
+
+fn is_in_use(entry: &lopdf::xref::XrefEntry) -> bool {
+    use lopdf::xref::XrefEntry;
+    matches!(
+        entry,
+        XrefEntry::Normal { .. } | XrefEntry::Compressed { .. }
+    )
 }
 
 /// Load filter that leaves out `/UserProperties` attribute objects: data an
@@ -4452,25 +4485,56 @@ fn skip_user_properties(
     }
 }
 
+/// [`skip_user_properties`] that also leaves out the structure tree.
+fn skip_structure_tree(
+    id: lopdf::ObjectId,
+    object: &mut lopdf::Object,
+) -> Option<(lopdf::ObjectId, lopdf::Object)> {
+    if let lopdf::Object::Dictionary(dict) = object {
+        let element = dict.has(b"S")
+            && dict.has(b"P")
+            && (!dict.has(b"Type") || dict.has_type(b"StructElem"));
+        if element || dict.has_type(b"StructTreeRoot") {
+            return None;
+        }
+    }
+    skip_user_properties(id, object)
+}
+
 /// [`skip_user_properties`] that also leaves out an object stream over the
 /// decompression bound.
 fn skip_user_properties_and_oversized_object_streams(
     id: lopdf::ObjectId,
     object: &mut lopdf::Object,
 ) -> Option<(lopdf::ObjectId, lopdf::Object)> {
-    if let lopdf::Object::Stream(stream) = object {
-        if stream.dict.has_type(b"ObjStm")
+    if is_oversized_object_stream(object) {
+        return None;
+    }
+    skip_user_properties(id, object)
+}
+
+/// [`skip_structure_tree`] that also leaves out an object stream over the
+/// decompression bound.
+fn skip_structure_tree_and_oversized_object_streams(
+    id: lopdf::ObjectId,
+    object: &mut lopdf::Object,
+) -> Option<(lopdf::ObjectId, lopdf::Object)> {
+    if is_oversized_object_stream(object) {
+        return None;
+    }
+    skip_structure_tree(id, object)
+}
+
+fn is_oversized_object_stream(object: &lopdf::Object) -> bool {
+    object.as_stream().is_ok_and(|stream| {
+        stream.dict.has_type(b"ObjStm")
             && matches!(
                 stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES),
                 Err(lopdf::Error::Decompress(
                     lopdf::DecompressError::MemoryLimitExceeded { .. }
                 ))
             )
-        {
-            return None;
-        }
-    }
-    skip_user_properties(id, object)
+    })
 }
 
 fn load_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
@@ -7230,11 +7294,18 @@ mod tests {
             "P" => vec![property.into()],
         });
         let layout = doc.add_object(dictionary! { "O" => "Layout", "Placement" => "Block" });
+        let tree = doc.new_object_id();
         let element = doc.add_object(dictionary! {
             "S" => "P",
+            "P" => tree,
+            "Pg" => page,
+            "K" => 0,
             "A" => vec![user_properties.into(), layout.into()],
         });
-        let tree = doc.add_object(dictionary! { "Type" => "StructTreeRoot", "K" => element });
+        doc.set_object(
+            tree,
+            dictionary! { "Type" => "StructTreeRoot", "K" => element },
+        );
         let catalog = doc.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => pages,
@@ -7264,6 +7335,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn loading_leaves_out_the_structure_tree_of_a_very_large_document_only() {
+        let has_structure_tree = |doc: &mut Document| {
+            let mut bytes = Vec::new();
+            doc.save_modern(&mut bytes).unwrap();
+            let (loaded, page_count) = load_document_from_mem(&bytes).unwrap();
+            assert_eq!(page_count, 1);
+            let element = loaded.objects.values().any(|object| {
+                object
+                    .as_dict()
+                    .is_ok_and(|dict| dict.has(b"S") && dict.has(b"P"))
+            });
+            assert_eq!(
+                element,
+                structure_tree::StructTree::from_doc(&loaded).is_some()
+            );
+            element
+        };
+
+        let (mut doc, _, _) = document_with_user_properties();
+        // Saving adds the object streams, about one per hundred objects.
+        while doc.objects.len() < MAX_OBJECTS_WITH_STRUCTURE_TREE / 100 * 98 {
+            doc.add_object(0);
+        }
+        assert!(has_structure_tree(&mut doc));
+        while doc.objects.len() <= MAX_OBJECTS_WITH_STRUCTURE_TREE {
+            doc.add_object(0);
+        }
+        assert!(!has_structure_tree(&mut doc));
     }
 
     #[test]
