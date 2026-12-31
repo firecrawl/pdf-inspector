@@ -26,9 +26,9 @@ version and date. Earlier releases are described in their
   the fields of map features, is no longer loaded unless the document's page
   tree is damaged. Nothing read it, and it could take more than 1 GB of
   memory.
-- Long arrays that are mostly null, as in the `/ParentTree` of some tagged
-  PDFs, are no longer loaded unless the document's page tree is damaged.
-  Nothing read them, and they could take more than 1 GB of memory.
+- The nulls of a long array that is mostly null, as in the `/ParentTree` of
+  some tagged PDFs, are no longer loaded unless the document's page tree is
+  damaged. Nothing read them, and they could take about 1 GB of memory.
 - The structure tree of a tagged PDF with more than 300,000 objects is no
   longer loaded unless the document's page tree is damaged. It could take
   more than 1 GB of memory. Headings and tables of such a document come from

@@ -4375,8 +4375,8 @@ fn finish_loaded_document(
     if missing > 1000 && missing.saturating_mul(64) > expected {
         log::warn!(
             "loaded {loaded} of {expected} xref object slots; the rest are free \
-             xref entries, user properties, mostly null arrays, the structure \
-             tree of a very large document, or object streams skipped over the \
+             xref entries, user properties, the structure tree of a very large \
+             document, or object streams skipped over the \
              {MAX_STREAM_DECOMPRESSED_BYTES}-byte decompression bound, and will \
              resolve as not-found"
         );
@@ -4460,7 +4460,7 @@ fn is_in_use(entry: &lopdf::xref::XrefEntry) -> bool {
     )
 }
 
-/// Items an array may have before one that is mostly null is left out.
+/// Items a mostly null array may have before its nulls are left out.
 const MAX_SPARSE_ARRAY_ITEMS: usize = 1_000;
 
 /// Load filter that leaves out two kinds of data that nothing here reads and
@@ -4468,9 +4468,11 @@ const MAX_SPARSE_ARRAY_ITEMS: usize = 1_000;
 ///
 /// - `/UserProperties` attribute objects: data an authoring tool attached to
 ///   the structure tree, such as the fields of a map feature.
-/// - Long arrays that are mostly null. A page's entry in the `/ParentTree`
-///   has a slot for every marked-content id up to the highest one, and some
-///   authoring tools number those ids through the whole document.
+/// - The nulls of a long array that is mostly null. A page's entry in the
+///   `/ParentTree` has a slot for every marked-content id up to the highest
+///   one, and some authoring tools number those ids through the whole
+///   document. The other items stay, so no page or annotation is lost if
+///   another array looks like this.
 fn skip_unread_tag_data(
     id: lopdf::ObjectId,
     object: &mut lopdf::Object,
@@ -4488,7 +4490,9 @@ fn skip_unread_tag_data(
             if items.len() > MAX_SPARSE_ARRAY_ITEMS
                 && items.iter().filter(|item| item.is_null()).count() > items.len() / 2 =>
         {
-            None
+            items.retain(|item| !item.is_null());
+            items.shrink_to_fit();
+            Some((id, object.clone()))
         }
         // lopdf keeps its own copy of every object it reads directly, which
         // all streams are, and only checks that something is returned. It uses
@@ -7351,7 +7355,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_leaves_out_long_mostly_null_arrays_only() {
+    fn loading_leaves_out_the_nulls_of_long_mostly_null_arrays_only() {
         use lopdf::Object;
 
         let (mut doc, _, pages) = document_with_user_properties();
@@ -7373,7 +7377,10 @@ mod tests {
         for bytes in [plain, packed] {
             let (loaded, page_count) = load_document_from_mem(&bytes).unwrap();
             assert_eq!(page_count, 1);
-            assert!(!loaded.objects.contains_key(&sparse));
+            assert_eq!(
+                loaded.get_object(sparse).unwrap(),
+                &Object::Array(vec![pages.into()])
+            );
             for id in kept {
                 assert_eq!(loaded.get_object(id).unwrap(), doc.get_object(id).unwrap());
             }
