@@ -4412,15 +4412,17 @@ const MAX_OBJECTS_WITH_STRUCTURE_TREE: usize = 300_000;
 
 fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
     let load = |filter| {
-        Document::load_mem_with_options(
-            buf,
-            lopdf::LoadOptions {
-                password: password.map(str::to_string),
-                filter,
-                max_decompressed_size: Some(MAX_STREAM_DECOMPRESSED_BYTES),
-                ..Default::default()
-            },
-        )
+        on_load_threads(|| {
+            Document::load_mem_with_options(
+                buf,
+                lopdf::LoadOptions {
+                    password: password.map(str::to_string),
+                    filter,
+                    max_decompressed_size: Some(MAX_STREAM_DECOMPRESSED_BYTES),
+                    ..Default::default()
+                },
+            )
+        })
     };
     // A filter that keeps nothing reads the cross-reference table without
     // expanding any object stream.
@@ -4450,6 +4452,34 @@ fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::E
         }
         result => result,
     }
+}
+
+/// Threads that load documents. Each one expands a whole object stream before
+/// the load filter sees its objects, and those can take many times the size of
+/// the stream, so with one thread per core a large machine needs far more
+/// memory for the same document.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_LOAD_THREADS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn on_load_threads<T: Send>(load: impl FnOnce() -> T + Send) -> T {
+    static POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.min(MAX_LOAD_THREADS))
+            .thread_name(|index| format!("pdf-load-{index}"))
+            .build()
+            .ok()
+    });
+    match &*POOL {
+        Some(pool) => pool.install(load),
+        None => load(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_load_threads<T>(load: impl FnOnce() -> T) -> T {
+    load()
 }
 
 fn is_in_use(entry: &lopdf::xref::XrefEntry) -> bool {
@@ -7352,6 +7382,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn documents_load_on_a_few_threads_only() {
+        let threads = on_load_threads(rayon::current_num_threads);
+        assert!((1..=MAX_LOAD_THREADS).contains(&threads));
     }
 
     #[test]
