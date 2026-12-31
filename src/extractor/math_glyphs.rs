@@ -157,14 +157,14 @@ impl<'a> FontContext<'a> {
                     tounicode_refs.insert(resource_name.clone(), obj_ref.0);
                 }
                 Ok(Object::Stream(s)) => {
-                    let data = s
-                        .decompressed_content()
-                        .unwrap_or_else(|_| s.content.clone());
-                    if let Some(entry) =
-                        crate::tounicode::build_cmap_entry_from_stream(&data, font_dict, doc, 0)
-                    {
-                        with_tounicode.insert(resource_name.clone());
-                        inline_cmaps.insert(resource_name.clone(), entry);
+                    let limit = crate::MAX_STREAM_DECOMPRESSED_BYTES;
+                    if let Some(data) = super::content_decode::decompressed_within(s, limit) {
+                        if let Some(entry) =
+                            crate::tounicode::build_cmap_entry_from_stream(&data, font_dict, doc, 0)
+                        {
+                            with_tounicode.insert(resource_name.clone());
+                            inline_cmaps.insert(resource_name.clone(), entry);
+                        }
                     }
                 }
                 Ok(_) => {}
