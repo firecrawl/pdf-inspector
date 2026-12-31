@@ -22,6 +22,9 @@ version and date. Earlier releases are described in their
 - A PDF whose cross-reference table points many entries at one offset no
   longer parses the object there once per entry, which could use gigabytes
   of memory. This comes from updating `lopdf` to 0.48.0.
+- `/UserProperties` data attached to a tagged PDF's structure tree, such as
+  the fields of map features, is no longer loaded. Nothing read it, and it
+  could take more than 1 GB of memory.
 
 ## [1.27.2] - 2026-12-03
 
