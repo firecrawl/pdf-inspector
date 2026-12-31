@@ -4520,8 +4520,14 @@ fn skip_unread_tag_data(
             if items.len() > MAX_SPARSE_ARRAY_ITEMS
                 && items.iter().filter(|item| item.is_null()).count() > items.len() / 2 =>
         {
-            items.retain(|item| !item.is_null());
-            items.shrink_to_fit();
+            // A new array, because shrinking this one in place leaves its first
+            // bytes in use and the allocator cannot reuse the space for the
+            // next long array.
+            *items = items
+                .iter()
+                .filter(|item| !item.is_null())
+                .cloned()
+                .collect();
             Some((id, object.clone()))
         }
         // lopdf keeps its own copy of every object it reads directly, which

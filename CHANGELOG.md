@@ -28,7 +28,7 @@ version and date. Earlier releases are described in their
   memory.
 - The nulls of a long array that is mostly null, as in the `/ParentTree` of
   some tagged PDFs, are no longer loaded unless the document's page tree is
-  damaged. Nothing read them, and they could take about 1 GB of memory.
+  damaged. Nothing read them, and they could take more than 1 GB of memory.
 - A document is loaded on at most four threads instead of one per core, so
   the memory it needs no longer grows with the size of the machine.
 - The structure tree of a tagged PDF with more than 300,000 objects is no
