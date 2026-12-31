@@ -915,6 +915,39 @@ struct MarkdownConversionOutput {
     detected_tables: Vec<(u32, crate::tables::Table)>,
 }
 
+/// Whether a row of a tagged table has text on both sides of a proposed split.
+///
+/// Only rows whose cells name their header cells count, as a table that is
+/// used to lay out a page has no headers to name.
+fn tagged_row_spans_band_boundary(
+    items: &[TextItem],
+    struct_tables: &[crate::structure_tree::StructTable],
+    page: u32,
+    bands: &[(f32, f32)],
+) -> bool {
+    let boundaries = || bands.iter().skip(1).map(|&(start, _)| start);
+    if boundaries().next().is_none() {
+        return false;
+    }
+    // The first and last left edge of the text of each marked-content ID.
+    let mut edges: HashMap<i64, (f32, f32)> = HashMap::new();
+    for item in items {
+        if let Some(mcid) = item.mcid {
+            let (first, last) = edges.entry(mcid).or_insert((item.x, item.x));
+            (*first, *last) = (first.min(item.x), last.max(item.x));
+        }
+    }
+    let rows = struct_tables.iter().flat_map(|table| &table.rows);
+    rows.filter(|row| row.columns.is_some()).any(|row| {
+        let mcids = row.cells.iter().flat_map(|cell| &cell.mcids);
+        let on_page = mcids.filter(|&&(_, mcid_page)| mcid_page == page);
+        on_page
+            .filter_map(|(mcid, _)| edges.get(mcid).copied())
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .is_some_and(|(first, last)| boundaries().any(|x| first < x && x <= last))
+    })
+}
+
 /// Derive a side-by-side split from rect hint regions.
 ///
 /// When `split_side_by_side` doesn't detect a gap (e.g. the text gap is too
@@ -1684,11 +1717,22 @@ fn convert_items_with_rects_lines_and_table_output(
             );
             bands.clear();
         }
+        // So does a tagged row with cells on both sides.
+        let cuts_tagged_row = |bands: &[(f32, f32)]| {
+            tagged_row_spans_band_boundary(&page_items, struct_tables, page, bands)
+        };
+        if cuts_tagged_row(&bands) {
+            log::debug!("page {page}: side-by-side split vetoed by a tagged table row");
+            bands.clear();
+        }
         // Fallback: use rect hint regions to detect side-by-side layout
         // when the text gap is too narrow for split_side_by_side to detect
         // (e.g. calendars with left/right month columns ~10pt apart).
         if bands.is_empty() {
             bands = split_from_hint_regions(&page_items, rects, page);
+            if cuts_tagged_row(&bands) {
+                bands.clear();
+            }
             // Only track hint-derived splits for non-table line grouping.
             // split_side_by_side splits already scope table detection and
             // their non-table items should flow through normal line grouping.
@@ -2590,6 +2634,7 @@ mod tests {
             cells: vec![],
             item_indices: (0..detection_items.len()).collect(),
             kind: crate::tables::TableKind::Data,
+            tagged_rows: false,
         };
 
         // Footer-only candidate: every item is furniture -> vetoed.

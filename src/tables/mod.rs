@@ -36,6 +36,7 @@ mod detect_struct;
 mod financial;
 mod format;
 mod grid;
+mod sparse_rows;
 pub mod structured;
 
 pub use detect_heuristic::detect_tables;
@@ -1547,6 +1548,10 @@ pub struct Table {
     pub item_indices: Vec<usize>,
     /// Data table vs TOC. Set by `Table::new` from `cells`.
     pub kind: TableKind,
+    /// Every row is a row of the PDF's own tags with its cells in known
+    /// columns, so a blank first cell is a blank and never the sign of text
+    /// wrapped from the row above. `Table::new` sets `false`.
+    pub tagged_rows: bool,
 }
 
 impl Table {
@@ -1568,6 +1573,7 @@ impl Table {
             cells,
             item_indices,
             kind,
+            tagged_rows: false,
         }
     }
 }
@@ -1732,6 +1738,7 @@ mod tests {
             ],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         let md = table_to_markdown(&table);
@@ -2514,6 +2521,7 @@ mod tests {
             ],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
 
         let md = table_to_markdown(&table);

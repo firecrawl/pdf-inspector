@@ -33,7 +33,18 @@ use std::collections::HashMap;
 /// (`group_indices_into_lines`: the 5 pt window between two fragments of
 /// 8⅓ pt and above, narrower where either is small) and x-sorted within
 /// each, and the result is that order minus the fused glyphs.
+#[cfg(test)]
 pub(crate) fn merge_subscript_items(items: Vec<TextItem>) -> Vec<TextItem> {
+    merge_subscript_items_in_cells(items, None)
+}
+
+/// [`merge_subscript_items`] with the tagged table cell of each marked-content
+/// id on the page. A script and its anchor always come from the same cell, so
+/// a small raised number stays out of the text in the cell beside it.
+pub(crate) fn merge_subscript_items_in_cells(
+    items: Vec<TextItem>,
+    tagged_cells: Option<&HashMap<i64, usize>>,
+) -> Vec<TextItem> {
     if items.len() < 2 {
         return items;
     }
@@ -59,7 +70,7 @@ pub(crate) fn merge_subscript_items(items: Vec<TextItem>) -> Vec<TextItem> {
         }
     }
 
-    let runs = detect_script_runs(&ordered);
+    let runs = detect_script_runs(&ordered, tagged_cells);
     apply_script_runs(ordered, &runs)
 }
 
@@ -224,7 +235,11 @@ fn script_anchor_gap(
 }
 
 /// Find every super/subscript glyph run and its anchor.
-fn detect_script_runs(items: &[TextItem]) -> Vec<ScriptRun> {
+fn detect_script_runs(
+    items: &[TextItem],
+    tagged_cells: Option<&HashMap<i64, usize>>,
+) -> Vec<ScriptRun> {
+    let table_cell = |item: &TextItem| item.mcid.and_then(|mcid| tagged_cells?.get(&mcid));
     // Per page: every participant sorted by y (anchor lookup window) and the
     // glyph-shaped subset sorted by x (run assembly).
     let mut by_page: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -265,7 +280,8 @@ fn detect_script_runs(items: &[TextItem]) -> Vec<ScriptRun> {
                 let last = &items[*chain.last().unwrap()];
                 let fs = last.font_size.max(glyph.font_size);
                 let gap = glyph.x - item_right(last);
-                (last.y - glyph.y).abs() <= SCRIPT_RUN_BASELINE_TOL
+                table_cell(last) == table_cell(glyph)
+                    && (last.y - glyph.y).abs() <= SCRIPT_RUN_BASELINE_TOL
                     && (last.font_size - glyph.font_size).abs() <= fs * SCRIPT_RUN_SIZE_STEP
                     && gap <= fs * SCRIPT_CHAIN_GAP
                     && gap >= -fs
@@ -317,7 +333,7 @@ fn detect_script_runs(items: &[TextItem]) -> Vec<ScriptRun> {
                 if body.y > first.y + window {
                     break;
                 }
-                if chain.contains(&n) {
+                if chain.contains(&n) || table_cell(body) != table_cell(first) {
                     continue;
                 }
                 let Some((gap, on_left)) = script_anchor_gap(first, last, run_fs, body) else {
@@ -552,6 +568,22 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "A¹");
         assert!(merged[0].legacy_symbol_rewrite);
+    }
+
+    #[test]
+    fn raised_number_is_not_merged_into_the_cell_beside_it() {
+        let mut word = make_item_fs("Fees", 20.0, 100.0, 18.0, 10.0);
+        let mut number = make_item_fs("1", 38.5, 103.0, 3.0, 5.0);
+        (word.mcid, number.mcid) = (Some(7), Some(8));
+        let items = vec![word, number];
+
+        let two_cells = HashMap::from([(7, 0), (8, 1)]);
+        let kept = merge_subscript_items_in_cells(items.clone(), Some(&two_cells));
+        assert_eq!(texts(&kept), ["Fees", "1"]);
+
+        let one_cell = HashMap::from([(7, 0), (8, 0)]);
+        let merged = merge_subscript_items_in_cells(items, Some(&one_cell));
+        assert_eq!(texts(&merged), ["Fees¹"]);
     }
 
     // ---- fusion behaviour carried over from the fusion-only pass ----

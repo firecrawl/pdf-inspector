@@ -18,7 +18,7 @@ pub fn table_to_markdown(table: &Table) -> String {
     }
 
     // Clean up the table: merge continuation rows, extract footnotes, remove empty rows
-    let (cleaned_cells, footnotes) = clean_table_cells(&table.cells);
+    let (cleaned_cells, footnotes) = clean_table_rows(&table.cells, table.tagged_rows);
 
     if cleaned_cells.is_empty() {
         return String::new();
@@ -70,7 +70,7 @@ pub(crate) fn is_complete_data_table(table: &Table) -> bool {
         return false;
     }
 
-    let (cleaned_cells, _) = clean_table_cells(&table.cells);
+    let (cleaned_cells, _) = clean_table_rows(&table.cells, table.tagged_rows);
     cleaned_cells.len() >= 2 && cleaned_cells.first().is_some_and(|row| row.len() >= 2)
 }
 
@@ -291,8 +291,14 @@ fn ends_like_incomplete_phrase(cell: &str) -> bool {
         || lower.ends_with('/')
 }
 
-/// Clean up table cells: merge continuation rows, extract footnotes, remove empty rows
+#[cfg(test)]
 fn clean_table_cells(cells: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<String>) {
+    clean_table_rows(cells, false)
+}
+
+/// Clean up table cells: merge continuation rows (unless the rows are known
+/// to be `tagged_rows`), extract footnotes, remove empty rows
+fn clean_table_rows(cells: &[Vec<String>], tagged_rows: bool) -> (Vec<Vec<String>>, Vec<String>) {
     let mut cleaned: Vec<Vec<String>> = Vec::new();
     let mut footnotes: Vec<String> = Vec::new();
 
@@ -461,7 +467,7 @@ fn clean_table_cells(cells: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<String>) {
             && !looks_like_section_label_row
             && !is_short_subheader;
 
-        let is_continuation = is_classic_continuation || is_wrapped_continuation;
+        let is_continuation = !tagged_rows && (is_classic_continuation || is_wrapped_continuation);
 
         if is_continuation {
             // Merge with previous row
@@ -925,6 +931,7 @@ mod tests {
             ],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
         let md = table_to_markdown(&table);
         assert!(md.contains("|Name|"));
@@ -941,6 +948,7 @@ mod tests {
             cells: vec![vec!["Only".into(), "Row".into()]],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
         let md = table_to_markdown(&table);
         assert!(md.contains("|Only|"));
@@ -958,6 +966,7 @@ mod tests {
             ],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
         assert!(is_complete_data_table(&complete));
 
@@ -978,6 +987,7 @@ mod tests {
             cells: vec![],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
         assert_eq!(table_to_markdown(&table), "");
     }
@@ -994,6 +1004,7 @@ mod tests {
             ],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
         let md = table_to_markdown(&table);
         assert!(md.contains("(1) Footnote text"));
@@ -1010,6 +1021,7 @@ mod tests {
             ],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
         let md = table_to_markdown(&table);
         assert!(md.contains("名前"));
@@ -1024,6 +1036,7 @@ mod tests {
             cells: vec![vec![]],
             item_indices: vec![],
             kind: TableKind::Data,
+            tagged_rows: false,
         };
         assert_eq!(table_to_markdown(&table), "");
     }
