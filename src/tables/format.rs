@@ -505,7 +505,7 @@ fn is_footnote_row(text: &str) -> bool {
         let inside = &trimmed[1..];
         if let Some(close_idx) = inside.find(')') {
             let num_part = &inside[..close_idx];
-            if num_part.chars().all(|c| c.is_ascii_digit()) {
+            if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
                 return true;
             }
         }
@@ -576,6 +576,19 @@ mod tests {
     #[test]
     fn test_is_footnote_row_empty_false() {
         assert!(!is_footnote_row(""));
+    }
+
+    #[test]
+    fn test_is_footnote_row_empty_parens_false() {
+        assert!(!is_footnote_row("()"));
+        assert!(!is_footnote_row("() -> Result"));
+        let cells = vec![
+            vec!["Signature".to_string(), "Description".to_string()],
+            vec!["()".to_string(), "unit type".to_string()],
+        ];
+        let (cleaned, footnotes) = clean_table_cells(&cells);
+        assert_eq!(cleaned.len(), 2);
+        assert!(footnotes.is_empty());
     }
 
     // --- clean_table_cells ---
