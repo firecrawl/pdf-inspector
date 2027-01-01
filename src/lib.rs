@@ -4375,8 +4375,8 @@ fn finish_loaded_document(
     if missing > 1000 && missing.saturating_mul(64) > expected {
         log::warn!(
             "loaded {loaded} of {expected} xref object slots; the rest are free \
-             xref entries, user properties, the structure tree of a very large \
-             document, or object streams skipped over the \
+             xref entries, user properties, bookmarks, the structure tree of a \
+             very large document, or object streams skipped over the \
              {MAX_STREAM_DECOMPRESSED_BYTES}-byte decompression bound, and will \
              resolve as not-found"
         );
@@ -4434,14 +4434,14 @@ fn load_bounded(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::E
         log::warn!("leaving out the structure tree of a document with {objects} objects");
         load(Some(skip_structure_tree))
     } else {
-        load(Some(skip_unread_tag_data))
+        load(Some(skip_unread_data))
     };
     match filtered {
         Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
             load(Some(if objects > MAX_OBJECTS_WITH_STRUCTURE_TREE {
                 skip_structure_tree_and_oversized_object_streams
             } else {
-                skip_unread_tag_data_and_oversized_object_streams
+                skip_unread_data_and_oversized_object_streams
             }))
         }
         // lopdf rebuilds a damaged page tree only when it loads without a
@@ -4493,9 +4493,11 @@ fn is_in_use(entry: &lopdf::xref::XrefEntry) -> bool {
 /// Items a mostly null array may have before its nulls are left out.
 const MAX_SPARSE_ARRAY_ITEMS: usize = 1_000;
 
-/// Load filter that leaves out two kinds of data that nothing here reads and
-/// that can hold millions of values in a tagged PDF:
+/// Load filter that leaves out data that nothing here reads and that can hold
+/// millions of values:
 ///
+/// - Bookmarks: the items of the `/Outlines` tree, which merging files can
+///   multiply until they are nearly all of a document's objects.
 /// - `/UserProperties` attribute objects: data an authoring tool attached to
 ///   the structure tree, such as the fields of a map feature.
 /// - The nulls of a long array that is mostly null. A page's entry in the
@@ -4503,7 +4505,7 @@ const MAX_SPARSE_ARRAY_ITEMS: usize = 1_000;
 ///   one, and some authoring tools number those ids through the whole
 ///   document. The other items stay, so no page or annotation is lost if
 ///   another array looks like this.
-fn skip_unread_tag_data(
+fn skip_unread_data(
     id: lopdf::ObjectId,
     object: &mut lopdf::Object,
 ) -> Option<(lopdf::ObjectId, lopdf::Object)> {
@@ -4512,7 +4514,8 @@ fn skip_unread_tag_data(
             if dict
                 .get(b"O")
                 .and_then(lopdf::Object::as_name)
-                .is_ok_and(|owner| owner == b"UserProperties") =>
+                .is_ok_and(|owner| owner == b"UserProperties")
+                || is_bookmark(dict) =>
         {
             None
         }
@@ -4538,7 +4541,13 @@ fn skip_unread_tag_data(
     }
 }
 
-/// [`skip_unread_tag_data`] that also leaves out the structure tree.
+/// A bookmark is the only kind of object with both a `/Title` and a
+/// `/Parent`, and has no `/Type`.
+fn is_bookmark(dict: &lopdf::Dictionary) -> bool {
+    dict.has(b"Title") && dict.has(b"Parent") && !dict.has(b"Type")
+}
+
+/// [`skip_unread_data`] that also leaves out the structure tree.
 fn skip_structure_tree(
     id: lopdf::ObjectId,
     object: &mut lopdf::Object,
@@ -4551,19 +4560,19 @@ fn skip_structure_tree(
             return None;
         }
     }
-    skip_unread_tag_data(id, object)
+    skip_unread_data(id, object)
 }
 
-/// [`skip_unread_tag_data`] that also leaves out an object stream over the
+/// [`skip_unread_data`] that also leaves out an object stream over the
 /// decompression bound.
-fn skip_unread_tag_data_and_oversized_object_streams(
+fn skip_unread_data_and_oversized_object_streams(
     id: lopdf::ObjectId,
     object: &mut lopdf::Object,
 ) -> Option<(lopdf::ObjectId, lopdf::Object)> {
     if is_oversized_object_stream(object) {
         return None;
     }
-    skip_unread_tag_data(id, object)
+    skip_unread_data(id, object)
 }
 
 /// [`skip_structure_tree`] that also leaves out an object stream over the
@@ -7391,6 +7400,54 @@ mod tests {
     }
 
     #[test]
+    fn loading_leaves_out_bookmarks_only() {
+        use lopdf::{dictionary, Object};
+
+        let (mut doc, _, pages) = document_with_user_properties();
+        let outlines = doc.new_object_id();
+        let bookmarks = [doc.new_object_id(), doc.new_object_id()];
+        doc.set_object(
+            bookmarks[0],
+            dictionary! {
+                "Title" => Object::string_literal("Part"),
+                "Parent" => outlines,
+                "First" => bookmarks[1],
+                "Last" => bookmarks[1],
+                "Count" => 1,
+            },
+        );
+        doc.set_object(
+            bookmarks[1],
+            dictionary! { "Title" => Object::string_literal("Slide"), "Parent" => bookmarks[0] },
+        );
+        doc.set_object(
+            outlines,
+            dictionary! { "First" => bookmarks[0], "Last" => bookmarks[0], "Count" => 2 },
+        );
+        let kept = [
+            outlines,
+            doc.add_object(dictionary! { "Title" => Object::string_literal("Report") }),
+            doc.add_object(
+                dictionary! { "Parent" => pages, "T" => Object::string_literal("Field") },
+            ),
+        ];
+        let (mut plain, mut packed) = (Vec::new(), Vec::new());
+        doc.save_to(&mut plain).unwrap();
+        doc.save_modern(&mut packed).unwrap();
+
+        for bytes in [plain, packed] {
+            let (loaded, page_count) = load_document_from_mem(&bytes).unwrap();
+            assert_eq!(page_count, 1);
+            for id in bookmarks {
+                assert!(!loaded.objects.contains_key(&id));
+            }
+            for id in kept {
+                assert_eq!(loaded.get_object(id).unwrap(), doc.get_object(id).unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn documents_load_on_a_few_threads_only() {
         let threads = on_load_threads(rayon::current_num_threads);
         assert!((1..=MAX_LOAD_THREADS).contains(&threads));
@@ -7479,7 +7536,7 @@ mod tests {
         let inside = format!("{:010}", object + 12);
         bytes[entry..entry + 10].copy_from_slice(inside.as_bytes());
 
-        let filtered = lopdf::LoadOptions::with_filter(skip_unread_tag_data);
+        let filtered = lopdf::LoadOptions::with_filter(skip_unread_data);
         let filtered = Document::load_mem_with_options(&bytes, filtered).unwrap();
         assert!(filtered.get_pages().is_empty());
         let (_, page_count) = load_document_from_mem(&bytes).unwrap();
