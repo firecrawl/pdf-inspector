@@ -7,6 +7,15 @@ version. A separate release pull request bumps the manifests with
 version and date. Earlier releases are described in their
 [GitHub releases](https://github.com/firecrawl/pdf-inspector/releases).
 
+## [Unreleased]
+
+### Fixed
+
+- A simple font's sparse ToUnicode CMap is read before the base
+  encoding and unreadable `/Differences` names, so its codes no longer
+  read as raw byte values: a heading set by macOS Quartz read `CÔNG TY`
+  as `CÔ!G TY`. A code it maps to a control character reads as U+FFFD.
+
 ## [1.27.2] - 2026-12-03
 
 Changes since 1.27.1.
