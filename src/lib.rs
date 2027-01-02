@@ -681,15 +681,33 @@ fn extract_pages_markdown_mem_impl(
     } else {
         HashSet::new()
     };
-    let table_page_set: HashSet<u32> = complexity.pages_with_tables.iter().copied().collect();
-    let doc_typography = compute_document_typography(
-        &all_items,
-        &page_number_removal_mask,
-        &repeated_header_footer_items,
-        &page_thresholds,
-        &table_page_set,
-        &chart_regions,
-        markdown_options.base_font_size,
+    let (doc_items, doc_page_number_removal_mask): (Vec<TextItem>, Vec<bool>) = all_items
+        .iter()
+        .zip(&page_number_removal_mask)
+        .filter(|(item, _)| {
+            !repeated_header_footer_items.contains(&HeaderFooterItemKey::from(*item))
+        })
+        .map(|(item, remove)| (item.clone(), *remove))
+        .unzip();
+    let doc_typography = markdown::compute_document_typography(
+        doc_items,
+        &MarkdownOptions {
+            include_page_numbers: false,
+            strip_headers_footers: false,
+            ..markdown_options.clone()
+        },
+        &all_rects,
+        &all_lines,
+        markdown::MarkdownDocumentContext {
+            page_thresholds: &page_thresholds,
+            struct_roles: None,
+            struct_tables: &[],
+            page_count,
+            prefiltered_page_number_pages: Some(&removed_page_number_pages),
+            prefiltered_page_number_mask: Some(&doc_page_number_removal_mask),
+            precomputed_chart_regions: Some(&chart_regions),
+            precomputed_typography: None,
+        },
     );
 
     // When caller doesn't specify pages, return every page in document order.
@@ -6692,45 +6710,6 @@ struct FolioFilteredItems {
 
 /// Resolve folios with complete document context, then select the caller's
 /// requested pages without losing those decisions.
-fn compute_document_typography(
-    items: &[TextItem],
-    removal_mask: &[bool],
-    excluded_items: &HashSet<HeaderFooterItemKey>,
-    page_thresholds: &HashMap<u32, f32>,
-    table_page_set: &HashSet<u32>,
-    chart_regions: &markdown::PageChartRegions,
-    explicit_base_size: Option<f32>,
-) -> markdown::analysis::DocumentTypography {
-    let mut text_items = Vec::new();
-    let mut page_image_regions: HashMap<u32, Vec<(f32, f32, f32, f32)>> = HashMap::new();
-    for (item, &remove) in items.iter().zip(removal_mask) {
-        match item.item_type {
-            types::ItemType::Image => {
-                page_image_regions.entry(item.page).or_default().push((
-                    item.x,
-                    item.y,
-                    item.x + item.width,
-                    item.y + item.height,
-                ));
-            }
-            types::ItemType::Text | types::ItemType::FormField => {
-                if !remove && !excluded_items.contains(&HeaderFooterItemKey::from(item)) {
-                    text_items.push(item.clone());
-                }
-            }
-            types::ItemType::Link(_) => {}
-        }
-    }
-    let doc_lines = extractor::group_prefiltered_items_into_lines_with_thresholds_and_regions(
-        text_items,
-        page_thresholds,
-        table_page_set,
-        chart_regions,
-        &page_image_regions,
-    );
-    markdown::analysis::DocumentTypography::from_lines(doc_lines, explicit_base_size)
-}
-
 fn select_items_with_document_folio_context(
     all_items: Vec<types::TextItem>,
     page_count: u32,
