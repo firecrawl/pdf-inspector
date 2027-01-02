@@ -23,8 +23,8 @@ use crate::types::{PdfLine, PdfRect, TextItem};
 use analysis::calculate_font_stats_from_items;
 use classify::{format_list_item, is_caption_line, is_code_like, is_list_item};
 use convert::{
-    merge_continuation_tables, to_markdown_from_lines_with_tables_and_images, ChartProseOrder,
-    PositionedMarkdown,
+    merge_continuation_tables, to_markdown_from_lines_with_tables_and_images_and_typography,
+    ChartProseOrder, PositionedMarkdown,
 };
 
 const CHART_REGION_PAD: f32 = 20.0;
@@ -1428,6 +1428,7 @@ pub fn to_markdown_from_items_with_rects_and_page_count(
             prefiltered_page_number_pages: None,
             prefiltered_page_number_mask: None,
             precomputed_chart_regions: None,
+            precomputed_typography: None,
         },
     )
 }
@@ -1448,6 +1449,9 @@ pub(crate) struct MarkdownDocumentContext<'a> {
     /// Optional chart masks shared with layout analysis so the geometry is
     /// detected once and interpreted identically by both pipelines.
     pub(crate) precomputed_chart_regions: Option<&'a PageChartRegions>,
+    /// Optional document-wide typography and spacing statistics so per-page
+    /// extraction matches full-document heading tiers and paragraph thresholds.
+    pub(crate) precomputed_typography: Option<&'a analysis::DocumentTypography>,
 }
 
 /// Convert positioned text items to markdown, using rectangles and line segments for table detection.
@@ -1494,6 +1498,7 @@ pub(crate) fn complete_table_markdown_from_items(
             prefiltered_page_number_pages: None,
             prefiltered_page_number_mask: None,
             precomputed_chart_regions: None,
+            precomputed_typography: None,
         },
         TableOutputMode::CompleteTables,
     );
@@ -1511,6 +1516,41 @@ pub(crate) fn complete_table_markdown_from_items(
     output
 }
 
+struct PreparedMarkdownConversion<'a> {
+    lines: Vec<crate::types::TextLine>,
+    page_tables: HashMap<u32, Vec<PositionedMarkdown>>,
+    page_images: HashMap<u32, Vec<PositionedMarkdown>>,
+    page_chart_map: PageChartRegions,
+    band_split_page_set: HashSet<u32>,
+    effective_struct_roles:
+        Option<&'a HashMap<u32, HashMap<i64, crate::structure_tree::StructRole>>>,
+    #[cfg(feature = "ocr")]
+    detected_tables: Vec<(u32, crate::tables::Table)>,
+}
+
+/// Compute document-wide typography and spacing statistics using the same
+/// table-exclusion, folio-filtering, and line-grouping pipeline as full
+/// Markdown conversion.
+pub(crate) fn compute_document_typography(
+    items: Vec<TextItem>,
+    options: &MarkdownOptions,
+    rects: &[crate::types::PdfRect],
+    pdf_lines: &[crate::types::PdfLine],
+    context: MarkdownDocumentContext<'_>,
+) -> analysis::DocumentTypography {
+    let lines = prepare_markdown_conversion(
+        items,
+        options,
+        rects,
+        pdf_lines,
+        context,
+        TableOutputMode::Markdown,
+    )
+    .map(|prepared| prepared.lines)
+    .unwrap_or_default();
+    analysis::DocumentTypography::from_lines(lines, options.base_font_size)
+}
+
 fn convert_items_with_rects_lines_and_table_output(
     items: Vec<TextItem>,
     options: MarkdownOptions,
@@ -1519,6 +1559,42 @@ fn convert_items_with_rects_lines_and_table_output(
     context: MarkdownDocumentContext<'_>,
     table_output_mode: TableOutputMode,
 ) -> MarkdownConversionOutput {
+    let precomputed_typography = context.precomputed_typography;
+    let Some(prepared) = prepare_markdown_conversion(
+        items,
+        &options,
+        rects,
+        pdf_lines,
+        context,
+        table_output_mode,
+    ) else {
+        return MarkdownConversionOutput::default();
+    };
+    let markdown = to_markdown_from_lines_with_tables_and_images_and_typography(
+        prepared.lines,
+        options,
+        prepared.page_tables,
+        prepared.page_images,
+        &prepared.page_chart_map,
+        &prepared.band_split_page_set,
+        prepared.effective_struct_roles,
+        precomputed_typography,
+    );
+    MarkdownConversionOutput {
+        markdown,
+        #[cfg(feature = "ocr")]
+        detected_tables: prepared.detected_tables,
+    }
+}
+
+fn prepare_markdown_conversion<'a>(
+    items: Vec<TextItem>,
+    options: &MarkdownOptions,
+    rects: &[crate::types::PdfRect],
+    pdf_lines: &[crate::types::PdfLine],
+    context: MarkdownDocumentContext<'a>,
+    table_output_mode: TableOutputMode,
+) -> Option<PreparedMarkdownConversion<'a>> {
     use crate::tables::{
         content_width, detect_tables_from_lines, detect_tables_from_rects,
         detect_tables_from_struct_tree, detect_tables_with_page_width, try_build_rect_guided_table,
@@ -1533,10 +1609,11 @@ fn convert_items_with_rects_lines_and_table_output(
         prefiltered_page_number_pages,
         prefiltered_page_number_mask,
         precomputed_chart_regions,
+        precomputed_typography: _,
     } = context;
 
     if items.is_empty() {
-        return MarkdownConversionOutput::default();
+        return None;
     }
 
     // Table detection must retain the original collection because short
@@ -2395,20 +2472,16 @@ fn convert_items_with_rects_lines_and_table_output(
     // Convert to markdown, inserting tables and images at appropriate positions
     let mut band_split_page_set: HashSet<u32> = page_band_splits.keys().copied().collect();
     band_split_page_set.extend(page_chart_prose_splits.keys().copied());
-    let markdown = to_markdown_from_lines_with_tables_and_images(
+    Some(PreparedMarkdownConversion {
         lines,
-        options,
         page_tables,
         page_images,
-        &page_chart_map,
-        &band_split_page_set,
+        page_chart_map,
+        band_split_page_set,
         effective_struct_roles,
-    );
-    MarkdownConversionOutput {
-        markdown,
         #[cfg(feature = "ocr")]
         detected_tables,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -2755,6 +2828,7 @@ mod tests {
                 prefiltered_page_number_pages: Some(&removed_pages),
                 prefiltered_page_number_mask: Some(&removal_mask),
                 precomputed_chart_regions: None,
+                precomputed_typography: None,
             },
         );
 

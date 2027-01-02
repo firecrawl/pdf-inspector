@@ -675,13 +675,40 @@ fn extract_pages_markdown_mem_impl(
         &chart_regions,
     );
 
-    // Compute font stats from full document (cross-page consistency).
-    let font_stats = markdown::analysis::calculate_font_stats_from_items(&filtered_items);
+    // Compute document-wide typography and spacing statistics once for cross-page consistency.
     let repeated_header_footer_items = if strip_repeated_headers_footers {
         repeated_header_footer_item_keys(&all_items, &page_thresholds, &chart_regions, page_count)
     } else {
         HashSet::new()
     };
+    let (doc_items, doc_page_number_removal_mask): (Vec<TextItem>, Vec<bool>) = all_items
+        .iter()
+        .zip(&page_number_removal_mask)
+        .filter(|(item, _)| {
+            !repeated_header_footer_items.contains(&HeaderFooterItemKey::from(*item))
+        })
+        .map(|(item, remove)| (item.clone(), *remove))
+        .unzip();
+    let doc_typography = markdown::compute_document_typography(
+        doc_items,
+        &MarkdownOptions {
+            include_page_numbers: false,
+            strip_headers_footers: false,
+            ..markdown_options.clone()
+        },
+        &all_rects,
+        &all_lines,
+        markdown::MarkdownDocumentContext {
+            page_thresholds: &page_thresholds,
+            struct_roles: None,
+            struct_tables: &[],
+            page_count,
+            prefiltered_page_number_pages: Some(&removed_page_number_pages),
+            prefiltered_page_number_mask: Some(&doc_page_number_removal_mask),
+            precomputed_chart_regions: Some(&chart_regions),
+            precomputed_typography: None,
+        },
+    );
 
     // When caller doesn't specify pages, return every page in document order.
     let all_pages: Vec<u32>;
@@ -777,9 +804,9 @@ fn extract_pages_markdown_mem_impl(
         let has_vector_text = signals.has_vector_text;
         let has_invisible_text_layer = signals.has_invisible_text_layer;
 
-        // Build markdown with document-wide font stats
+        // Build markdown with document-wide typography stats
         let options = MarkdownOptions {
-            base_font_size: Some(font_stats.most_common_size),
+            base_font_size: Some(doc_typography.base_size),
             include_page_numbers: false,
             strip_headers_footers: false,
             ..markdown_options.clone()
@@ -801,6 +828,7 @@ fn extract_pages_markdown_mem_impl(
                     prefiltered_page_number_pages: Some(&removed_page_number_pages),
                     prefiltered_page_number_mask: Some(&page_number_removal_mask),
                     precomputed_chart_regions: Some(&chart_regions),
+                    precomputed_typography: Some(&doc_typography),
                 },
             )
         };
@@ -4858,6 +4886,7 @@ fn process_document(
                         prefiltered_page_number_pages: Some(&removed_pages),
                         prefiltered_page_number_mask: Some(removal_mask.as_slice()),
                         precomputed_chart_regions: Some(&chart_regions),
+                        precomputed_typography: None,
                     },
                 ))
             };
