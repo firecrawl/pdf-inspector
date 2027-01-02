@@ -23,8 +23,8 @@ use crate::types::{PdfLine, PdfRect, TextItem};
 use analysis::calculate_font_stats_from_items;
 use classify::{format_list_item, is_caption_line, is_code_like, is_list_item};
 use convert::{
-    merge_continuation_tables, to_markdown_from_lines_with_tables_and_images, ChartProseOrder,
-    PositionedMarkdown,
+    merge_continuation_tables, to_markdown_from_lines_with_tables_and_images_and_typography,
+    ChartProseOrder, PositionedMarkdown,
 };
 
 const CHART_REGION_PAD: f32 = 20.0;
@@ -1428,6 +1428,7 @@ pub fn to_markdown_from_items_with_rects_and_page_count(
             prefiltered_page_number_pages: None,
             prefiltered_page_number_mask: None,
             precomputed_chart_regions: None,
+            precomputed_typography: None,
         },
     )
 }
@@ -1448,6 +1449,9 @@ pub(crate) struct MarkdownDocumentContext<'a> {
     /// Optional chart masks shared with layout analysis so the geometry is
     /// detected once and interpreted identically by both pipelines.
     pub(crate) precomputed_chart_regions: Option<&'a PageChartRegions>,
+    /// Optional document-wide typography and spacing statistics so per-page
+    /// extraction matches full-document heading tiers and paragraph thresholds.
+    pub(crate) precomputed_typography: Option<&'a analysis::DocumentTypography>,
 }
 
 /// Convert positioned text items to markdown, using rectangles and line segments for table detection.
@@ -1494,6 +1498,7 @@ pub(crate) fn complete_table_markdown_from_items(
             prefiltered_page_number_pages: None,
             prefiltered_page_number_mask: None,
             precomputed_chart_regions: None,
+            precomputed_typography: None,
         },
         TableOutputMode::CompleteTables,
     );
@@ -1533,6 +1538,7 @@ fn convert_items_with_rects_lines_and_table_output(
         prefiltered_page_number_pages,
         prefiltered_page_number_mask,
         precomputed_chart_regions,
+        precomputed_typography,
     } = context;
 
     if items.is_empty() {
@@ -2395,7 +2401,7 @@ fn convert_items_with_rects_lines_and_table_output(
     // Convert to markdown, inserting tables and images at appropriate positions
     let mut band_split_page_set: HashSet<u32> = page_band_splits.keys().copied().collect();
     band_split_page_set.extend(page_chart_prose_splits.keys().copied());
-    let markdown = to_markdown_from_lines_with_tables_and_images(
+    let markdown = to_markdown_from_lines_with_tables_and_images_and_typography(
         lines,
         options,
         page_tables,
@@ -2403,6 +2409,7 @@ fn convert_items_with_rects_lines_and_table_output(
         &page_chart_map,
         &band_split_page_set,
         effective_struct_roles,
+        precomputed_typography,
     );
     MarkdownConversionOutput {
         markdown,
@@ -2755,6 +2762,7 @@ mod tests {
                 prefiltered_page_number_pages: Some(&removed_pages),
                 prefiltered_page_number_mask: Some(&removal_mask),
                 precomputed_chart_regions: None,
+                precomputed_typography: None,
             },
         );
 

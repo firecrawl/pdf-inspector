@@ -5221,6 +5221,170 @@ fn test_extract_pages_markdown_keeps_line_based_tables() {
     );
 }
 
+fn make_issue_714_pdf() -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+
+    fn add_object(pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &str) {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body.as_bytes());
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+
+    let page_contents = [
+        concat!(
+            "BT ",
+            "/F2 20 Tf 1 0 0 1 55 730 Tm (Quarterly Field Notes) Tj ",
+            "/F1 12 Tf 1 0 0 1 55 698 Tm (Observations from the Q3 site visits to the coastal monitoring stations.) Tj ",
+            "/F2 14 Tf 1 0 0 1 55 674 Tm (Station summary) Tj ",
+            "/F1 12 Tf 1 0 0 1 55 650 Tm (- North Point: sensors calibrated, battery at 82%.) Tj ",
+            "/F1 12 Tf 1 0 0 1 55 634 Tm (- Harbor Mouth: salinity drift of 0.4 ppt since last visit.) Tj ",
+            "/F1 12 Tf 1 0 0 1 55 618 Tm (- Kelp Bed C: camera housing replaced.) Tj ",
+            "ET",
+        ),
+        concat!(
+            "BT ",
+            "/F2 14 Tf 1 0 0 1 55 730 Tm (Follow-ups) Tj ",
+            "/F1 12 Tf 1 0 0 1 55 698 Tm (Order two spare housings before the winter storms.) Tj ",
+            "/F1 12 Tf 1 0 0 1 55 672 Tm (Re-run the salinity calibration at Harbor Mouth in October.) Tj ",
+            "/F1 12 Tf 1 0 0 1 55 644 Tm (Contact: field team lead.) Tj ",
+            "ET",
+        ),
+    ];
+
+    add_object(
+        &mut pdf,
+        &mut offsets,
+        1,
+        "<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    add_object(
+        &mut pdf,
+        &mut offsets,
+        2,
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+    );
+    for (page_index, content) in page_contents.iter().enumerate() {
+        let page_id = 3 + page_index * 2;
+        let content_id = page_id + 1;
+        add_object(
+            &mut pdf,
+            &mut offsets,
+            page_id,
+            &format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R /F2 8 0 R >> >> /Contents {content_id} 0 R >>"
+            ),
+        );
+        add_object(
+            &mut pdf,
+            &mut offsets,
+            content_id,
+            &format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                content
+            ),
+        );
+    }
+    add_object(
+        &mut pdf,
+        &mut offsets,
+        7,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    );
+    add_object(
+        &mut pdf,
+        &mut offsets,
+        8,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+    );
+
+    let xref_start = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF",
+            offsets.len(),
+            xref_start
+        )
+        .as_bytes(),
+    );
+
+    pdf
+}
+
+#[test]
+fn test_extract_pages_markdown_uses_document_wide_heading_levels() {
+    let pdf = make_issue_714_pdf();
+
+    let all_pages = extract_pages_markdown_mem(&pdf, None).unwrap();
+    assert_eq!(all_pages.pages.len(), 2);
+    let page1 = &all_pages.pages[0].markdown;
+    let page2 = &all_pages.pages[1].markdown;
+    assert!(
+        page1.contains("# Quarterly Field Notes"),
+        "expected H1 title on page 1, got:\n{page1}"
+    );
+    assert!(
+        page1.contains("\n## Station summary\n"),
+        "expected standalone H2 on page 1, got:\n{page1}"
+    );
+    assert!(
+        !page1.contains("stations. **Station summary**"),
+        "heading was merged inline on page 1:\n{page1}"
+    );
+    assert!(
+        page2.contains("## Follow-ups"),
+        "expected H2 on page 2 matching page 1's 14pt bold heading, got:\n{page2}"
+    );
+    assert!(
+        !page2.contains("\n# Follow-ups") && !page2.starts_with("# Follow-ups"),
+        "14pt bold heading promoted to H1 on page 2:\n{page2}"
+    );
+    assert!(
+        page2.contains("Contact: field team lead.")
+            && !page2.contains("## Contact: field team lead."),
+        "plain body text promoted to heading on page 2:\n{page2}"
+    );
+
+    let only_page2 = extract_pages_markdown_mem(&pdf, Some(&[1])).unwrap();
+    assert_eq!(only_page2.pages.len(), 1);
+    let subset_p2 = &only_page2.pages[0].markdown;
+    assert!(
+        subset_p2.contains("## Follow-ups") && !subset_p2.starts_with("# Follow-ups"),
+        "subset per-page extraction lost document-wide heading tier:\n{subset_p2}"
+    );
+    assert!(
+        subset_p2.contains("Contact: field team lead.")
+            && !subset_p2.contains("## Contact: field team lead."),
+        "subset per-page extraction promoted body text to heading:\n{subset_p2}"
+    );
+
+    let full = process_pdf_mem(&pdf).unwrap().markdown.unwrap();
+    assert!(
+        full.contains("# Quarterly Field Notes"),
+        "expected H1 title in full extraction:\n{full}"
+    );
+    assert!(
+        full.contains("\n## Station summary\n"),
+        "expected standalone H2 in full extraction:\n{full}"
+    );
+    assert!(
+        full.contains("\n## Follow-ups\n"),
+        "expected H2 Follow-ups in full extraction:\n{full}"
+    );
+    assert!(
+        full.contains("Contact: field team lead.")
+            && !full.contains("## Contact: field team lead."),
+        "plain body text promoted to heading in full extraction:\n{full}"
+    );
+}
+
 #[test]
 fn test_extract_pages_markdown_uses_document_wide_folio_context() {
     let pdf = make_recurring_contextual_folio_pdf();

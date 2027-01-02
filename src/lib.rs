@@ -675,13 +675,22 @@ fn extract_pages_markdown_mem_impl(
         &chart_regions,
     );
 
-    // Compute font stats from full document (cross-page consistency).
-    let font_stats = markdown::analysis::calculate_font_stats_from_items(&filtered_items);
+    // Compute document-wide typography and spacing statistics once for cross-page consistency.
     let repeated_header_footer_items = if strip_repeated_headers_footers {
         repeated_header_footer_item_keys(&all_items, &page_thresholds, &chart_regions, page_count)
     } else {
         HashSet::new()
     };
+    let table_page_set: HashSet<u32> = complexity.pages_with_tables.iter().copied().collect();
+    let doc_typography = compute_document_typography(
+        &all_items,
+        &page_number_removal_mask,
+        &repeated_header_footer_items,
+        &page_thresholds,
+        &table_page_set,
+        &chart_regions,
+        markdown_options.base_font_size,
+    );
 
     // When caller doesn't specify pages, return every page in document order.
     let all_pages: Vec<u32>;
@@ -777,9 +786,9 @@ fn extract_pages_markdown_mem_impl(
         let has_vector_text = signals.has_vector_text;
         let has_invisible_text_layer = signals.has_invisible_text_layer;
 
-        // Build markdown with document-wide font stats
+        // Build markdown with document-wide typography stats
         let options = MarkdownOptions {
-            base_font_size: Some(font_stats.most_common_size),
+            base_font_size: Some(doc_typography.base_size),
             include_page_numbers: false,
             strip_headers_footers: false,
             ..markdown_options.clone()
@@ -801,6 +810,7 @@ fn extract_pages_markdown_mem_impl(
                     prefiltered_page_number_pages: Some(&removed_page_number_pages),
                     prefiltered_page_number_mask: Some(&page_number_removal_mask),
                     precomputed_chart_regions: Some(&chart_regions),
+                    precomputed_typography: Some(&doc_typography),
                 },
             )
         };
@@ -4858,6 +4868,7 @@ fn process_document(
                         prefiltered_page_number_pages: Some(&removed_pages),
                         prefiltered_page_number_mask: Some(removal_mask.as_slice()),
                         precomputed_chart_regions: Some(&chart_regions),
+                        precomputed_typography: None,
                     },
                 ))
             };
@@ -6681,6 +6692,45 @@ struct FolioFilteredItems {
 
 /// Resolve folios with complete document context, then select the caller's
 /// requested pages without losing those decisions.
+fn compute_document_typography(
+    items: &[TextItem],
+    removal_mask: &[bool],
+    excluded_items: &HashSet<HeaderFooterItemKey>,
+    page_thresholds: &HashMap<u32, f32>,
+    table_page_set: &HashSet<u32>,
+    chart_regions: &markdown::PageChartRegions,
+    explicit_base_size: Option<f32>,
+) -> markdown::analysis::DocumentTypography {
+    let mut text_items = Vec::new();
+    let mut page_image_regions: HashMap<u32, Vec<(f32, f32, f32, f32)>> = HashMap::new();
+    for (item, &remove) in items.iter().zip(removal_mask) {
+        match item.item_type {
+            types::ItemType::Image => {
+                page_image_regions.entry(item.page).or_default().push((
+                    item.x,
+                    item.y,
+                    item.x + item.width,
+                    item.y + item.height,
+                ));
+            }
+            types::ItemType::Text | types::ItemType::FormField => {
+                if !remove && !excluded_items.contains(&HeaderFooterItemKey::from(item)) {
+                    text_items.push(item.clone());
+                }
+            }
+            types::ItemType::Link(_) => {}
+        }
+    }
+    let doc_lines = extractor::group_prefiltered_items_into_lines_with_thresholds_and_regions(
+        text_items,
+        page_thresholds,
+        table_page_set,
+        chart_regions,
+        &page_image_regions,
+    );
+    markdown::analysis::DocumentTypography::from_lines(doc_lines, explicit_base_size)
+}
+
 fn select_items_with_document_folio_context(
     all_items: Vec<types::TextItem>,
     page_count: u32,

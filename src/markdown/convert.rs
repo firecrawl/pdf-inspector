@@ -234,6 +234,14 @@ fn find_isolated_lines(lines: &[TextLine], base_size: f32, para_threshold: f32) 
         if last_char == '-' || last_char == ',' || last_char == ';' {
             continue;
         }
+        // Plain body-size sentences ending in a period are regular prose, not
+        // standalone headings (even when isolated on a sparse page).
+        if last_char == '.'
+            && font_size < base_size * 1.05
+            && !super::analysis::line_is_mostly_bold(line)
+        {
+            continue;
+        }
         // Last word is a common continuation word → wrapped paragraph
         let last_word = trimmed.split_whitespace().last().unwrap_or("");
         let continuation_words = [
@@ -747,6 +755,7 @@ fn flush_page_tables_and_images(
 }
 
 /// Convert text lines to markdown, inserting tables and images at appropriate Y positions
+#[cfg(test)]
 pub(super) fn to_markdown_from_lines_with_tables_and_images(
     lines: Vec<TextLine>,
     options: MarkdownOptions,
@@ -758,31 +767,71 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
         &std::collections::HashMap<u32, std::collections::HashMap<i64, StructRole>>,
     >,
 ) -> String {
+    to_markdown_from_lines_with_tables_and_images_and_typography(
+        lines,
+        options,
+        page_tables,
+        page_images,
+        page_chart_regions,
+        band_split_pages,
+        struct_roles,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn to_markdown_from_lines_with_tables_and_images_and_typography(
+    lines: Vec<TextLine>,
+    options: MarkdownOptions,
+    page_tables: std::collections::HashMap<u32, Vec<PositionedMarkdown>>,
+    page_images: std::collections::HashMap<u32, Vec<PositionedMarkdown>>,
+    page_chart_regions: &std::collections::HashMap<u32, Vec<(f32, f32, f32, f32)>>,
+    band_split_pages: &HashSet<u32>,
+    struct_roles: Option<
+        &std::collections::HashMap<u32, std::collections::HashMap<i64, StructRole>>,
+    >,
+    precomputed_typography: Option<&super::analysis::DocumentTypography>,
+) -> String {
     if lines.is_empty() && page_tables.is_empty() && page_images.is_empty() {
         return String::new();
     }
 
-    // Calculate font statistics
-    let font_stats = calculate_font_stats(&lines);
-    let base_size = options
-        .base_font_size
-        .unwrap_or(font_stats.most_common_size);
-    let base_size = super::analysis::correct_base_size(&lines, base_size);
+    // Reuse document-wide font stats, heading tiers, and paragraph threshold
+    // when supplied (e.g., per-page extraction); otherwise derive them locally.
+    let local_font_stats;
+    let (font_stats, base_size) = if let Some(typography) = precomputed_typography {
+        (&typography.font_stats, typography.base_size)
+    } else {
+        local_font_stats = calculate_font_stats(&lines);
+        let base_size = options
+            .base_font_size
+            .unwrap_or(local_font_stats.most_common_size);
+        let base_size = super::analysis::correct_base_size(&lines, base_size);
+        (&local_font_stats, base_size)
+    };
 
     // Merge drop caps with following text
     let lines = merge_drop_caps(lines, base_size);
 
     // Discover heading tiers for this document
-    let heading_tiers = compute_heading_tiers(&lines, base_size);
+    let local_heading_tiers;
+    let heading_tiers = if let Some(typography) = precomputed_typography {
+        typography.heading_tiers.as_slice()
+    } else {
+        local_heading_tiers = compute_heading_tiers(&lines, base_size);
+        local_heading_tiers.as_slice()
+    };
 
     // Merge consecutive heading lines at the same level (e.g., wrapped titles)
-    let lines = merge_heading_lines(lines, base_size, &heading_tiers, struct_roles);
+    let lines = merge_heading_lines(lines, base_size, heading_tiers, struct_roles);
 
     // Compute the typical line spacing for paragraph break detection.
     // For double-spaced documents (like legal/government PDFs), the normal
     // line spacing can be 2.3x base_size, which would exceed a fixed 1.8x
     // threshold and cause every line to be treated as a paragraph break.
-    let para_threshold = compute_paragraph_threshold(&lines, base_size);
+    let para_threshold = precomputed_typography
+        .map(|typography| typography.para_threshold)
+        .unwrap_or_else(|| compute_paragraph_threshold(&lines, base_size));
 
     // Merge wrapped bold headings: a 2-3 line group of consecutive all-bold
     // body-size lines that is isolated as a group (paragraph break before
@@ -826,7 +875,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
     let sequence_heading_levels = classify_heading_sequences(
         &lines,
         base_size,
-        &heading_tiers,
+        heading_tiers,
         &isolated_lines,
         &sequence_excluded_lines,
     );
@@ -838,6 +887,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
     let mut current_page = 0u32;
     let mut prev_y = f32::MAX;
     let mut prev_x = 0.0f32;
+    let mut prev_font_size: Option<f32> = None;
     let mut in_list = false;
     let mut in_paragraph = false;
     let mut last_list_x: Option<f32> = None;
@@ -940,6 +990,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             current_page = line.page;
             prev_y = f32::MAX;
             prev_x = 0.0;
+            prev_font_size = None;
             paragraph_in_wrapped_bold_run = false;
 
             if options.include_page_numbers {
@@ -999,16 +1050,31 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             && prev_y < f32::MAX;
         let line_all_bold = !line.items.is_empty() && line.items.iter().all(|item| item.is_bold);
         let line_in_wrapped_bold_run = wrapped_bold_paragraph_lines.contains(&line_idx);
+        let line_font_size = line.items.first().map(|i| i.font_size).unwrap_or(base_size);
         let is_bold_to_regular_break = in_paragraph
             && paragraph_in_wrapped_bold_run
             && !line_in_wrapped_bold_run
             && !line_all_bold
             && y_gap > base_size * 1.2
             && y_gap <= para_threshold;
-        if (is_para_break || is_band_switch || is_bold_to_regular_break) && in_paragraph {
+        let is_larger_bold_heading_break = in_paragraph
+            && line_all_bold
+            && !line_in_wrapped_bold_run
+            && line_font_size >= base_size * 1.05
+            && prev_font_size.is_some_and(|pf| line_font_size > pf + 0.5)
+            && y_gap > base_size * 1.2
+            && y_gap <= para_threshold
+            && line.text().split_whitespace().count() <= 15;
+        if (is_para_break
+            || is_band_switch
+            || is_bold_to_regular_break
+            || is_larger_bold_heading_break)
+            && in_paragraph
+        {
             output.push_str("\n\n");
             in_paragraph = false;
             paragraph_in_wrapped_bold_run = false;
+            prev_font_size = None;
         }
         // Don't immediately end list on paragraph break
         // Let the continuation check below decide if we're still in a list
@@ -1139,7 +1205,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             detect_header_level(
                 line_font_size,
                 base_size,
-                &heading_tiers,
+                heading_tiers,
                 crate::markdown::analysis::line_is_mostly_bold(line),
             )
             .or_else(|| {
@@ -1158,7 +1224,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 if wrapped_bold_paragraph_lines.contains(&line_idx) {
                     return None;
                 }
-                let rarity = font_size_rarity(line_font_size, &font_stats);
+                let rarity = font_size_rarity(line_font_size, font_stats);
                 let all_bold = !line.items.is_empty() && line.items.iter().all(|i| i.is_bold);
                 let standalone = !in_paragraph;
                 let isolated = isolated_lines.contains(&line_idx);
@@ -1186,7 +1252,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 if numbered_bold
                     || (score >= 0.5 && standalone && enough_words && has_strong_signal)
                 {
-                    Some(bold_heading_level(&heading_tiers))
+                    Some(bold_heading_level(heading_tiers))
                 } else {
                     None
                 }
@@ -1328,6 +1394,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             line_in_wrapped_bold_run
         };
         in_paragraph = true;
+        prev_font_size = Some(line_font_size);
         prev_had_dot_leaders = cur_dot_leaders;
     }
 
@@ -1474,6 +1541,7 @@ pub fn to_markdown_from_lines(lines: Vec<TextLine>, options: MarkdownOptions) ->
     let mut output = String::new();
     let mut current_page = 0u32;
     let mut prev_y = f32::MAX;
+    let mut prev_font_size: Option<f32> = None;
     let mut in_list = false;
     let mut in_paragraph = false;
     let mut last_list_x: Option<f32> = None;
@@ -1493,6 +1561,7 @@ pub fn to_markdown_from_lines(lines: Vec<TextLine>, options: MarkdownOptions) ->
             }
             current_page = line.page;
             prev_y = f32::MAX;
+            prev_font_size = None;
             in_list = false;
             last_list_x = None;
             prev_had_dot_leaders = false;
@@ -1509,16 +1578,28 @@ pub fn to_markdown_from_lines(lines: Vec<TextLine>, options: MarkdownOptions) ->
         let is_para_break = y_gap.abs() > para_threshold;
         let line_all_bold = !line.items.is_empty() && line.items.iter().all(|item| item.is_bold);
         let line_in_wrapped_bold_run = wrapped_bold_paragraph_lines.contains(&line_idx);
+        let line_font_size = line.items.first().map(|i| i.font_size).unwrap_or(base_size);
         let is_bold_to_regular_break = in_paragraph
             && paragraph_in_wrapped_bold_run
             && !line_in_wrapped_bold_run
             && !line_all_bold
             && y_gap > base_size * 1.2
             && y_gap <= para_threshold;
-        if (is_para_break || is_bold_to_regular_break) && in_paragraph {
+        let is_larger_bold_heading_break = in_paragraph
+            && line_all_bold
+            && !line_in_wrapped_bold_run
+            && line_font_size >= base_size * 1.05
+            && prev_font_size.is_some_and(|pf| line_font_size > pf + 0.5)
+            && y_gap > base_size * 1.2
+            && y_gap <= para_threshold
+            && line.text().split_whitespace().count() <= 15;
+        if (is_para_break || is_bold_to_regular_break || is_larger_bold_heading_break)
+            && in_paragraph
+        {
             output.push_str("\n\n");
             in_paragraph = false;
             paragraph_in_wrapped_bold_run = false;
+            prev_font_size = None;
         }
         // Don't immediately end list on paragraph break
         // Let the continuation check below decide if we're still in a list
@@ -1706,6 +1787,7 @@ pub fn to_markdown_from_lines(lines: Vec<TextLine>, options: MarkdownOptions) ->
             line_in_wrapped_bold_run
         };
         in_paragraph = true;
+        prev_font_size = Some(line_font_size);
         prev_had_dot_leaders = cur_dot_leaders;
     }
 
@@ -1899,6 +1981,94 @@ mod tests {
         assert!(
             isolated.is_empty(),
             "dense page of isolated lines must be wiped"
+        );
+    }
+
+    #[test]
+    fn isolated_lines_reject_plain_body_size_sentences_ending_in_period() {
+        let mut lines: Vec<TextLine> = (0..12)
+            .map(|i| {
+                let mut item = make_item("Dense body text line.", 1, None);
+                item.font_size = 12.0;
+                item.y = 700.0 - i as f32 * 16.0;
+                make_line(vec![item])
+            })
+            .collect();
+        let mut trailing = make_item("Contact: field team lead.", 2, None);
+        trailing.font_size = 12.0;
+        trailing.y = 644.0;
+        lines.push(make_line(vec![trailing]));
+
+        let isolated = find_isolated_lines(&lines, 12.0, 20.0);
+        assert!(
+            !isolated.contains(&(lines.len() - 1)),
+            "plain body-size sentence ending in period must not be marked isolated"
+        );
+    }
+
+    #[test]
+    fn larger_bold_heading_breaks_paragraph_but_same_size_bold_does_not() {
+        let mut title = make_item("Quarterly Field Notes", 1, None);
+        title.font_size = 20.0;
+        title.is_bold = true;
+        title.y = 730.0;
+
+        let mut body1 = make_item("Observations from the Q3 site visits.", 1, None);
+        body1.font_size = 12.0;
+        body1.y = 698.0;
+
+        let mut body2 = make_item("More details on the equipment.", 1, None);
+        body2.font_size = 12.0;
+        body2.y = 674.0;
+
+        let mut wrapped_bold = make_item("important note", 1, None);
+        wrapped_bold.font_size = 12.0;
+        wrapped_bold.is_bold = true;
+        wrapped_bold.y = 650.0;
+
+        let mut body3 = make_item("Continuing the same paragraph after emphasis.", 1, None);
+        body3.font_size = 12.0;
+        body3.y = 626.0;
+
+        let mut heading = make_item("Station summary", 1, None);
+        heading.font_size = 14.0;
+        heading.is_bold = true;
+        heading.y = 602.0;
+
+        let mut trailing = make_item("North Point sensors calibrated.", 1, None);
+        trailing.font_size = 12.0;
+        trailing.y = 578.0;
+
+        // Six gaps ([32, 24, 24, 24, 24, 24]) give median 24pt and para_threshold 31.2pt,
+        // so both the same-size bold line and the larger bold heading sit within para_threshold.
+        let lines = vec![
+            make_line(vec![title]),
+            make_line(vec![body1]),
+            make_line(vec![body2]),
+            make_line(vec![wrapped_bold]),
+            make_line(vec![body3]),
+            make_line(vec![heading]),
+            make_line(vec![trailing]),
+        ];
+
+        let md = to_markdown_from_lines_with_tables_and_images(
+            lines,
+            MarkdownOptions::default(),
+            HashMap::new(),
+            HashMap::new(),
+            &HashMap::new(),
+            &std::collections::HashSet::new(),
+            None,
+        );
+
+        assert!(md.contains("# Quarterly Field Notes"), "got:\n{md}");
+        assert!(
+            md.contains("More details on the equipment. **important note** Continuing the same paragraph after emphasis."),
+            "same-size bold continuation should stay inline:\n{md}"
+        );
+        assert!(
+            md.contains("\n## Station summary\n"),
+            "larger all-bold heading should break paragraph and become H2:\n{md}"
         );
     }
 

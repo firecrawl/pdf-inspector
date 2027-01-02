@@ -15,6 +15,34 @@ pub(crate) struct FontStats {
     pub(crate) total_lines: usize,
 }
 
+/// Document-wide typography and spacing statistics shared across per-page
+/// Markdown conversions so heading tiers and paragraph thresholds stay
+/// consistent with full-document extraction.
+pub(crate) struct DocumentTypography {
+    pub(crate) font_stats: FontStats,
+    pub(crate) base_size: f32,
+    pub(crate) heading_tiers: Vec<f32>,
+    pub(crate) para_threshold: f32,
+}
+
+impl DocumentTypography {
+    pub(crate) fn from_lines(lines: Vec<TextLine>, explicit_base_size: Option<f32>) -> Self {
+        let font_stats = calculate_font_stats(&lines);
+        let base_size = explicit_base_size.unwrap_or(font_stats.most_common_size);
+        let base_size = correct_base_size(&lines, base_size);
+        let lines = super::preprocess::merge_drop_caps(lines, base_size);
+        let heading_tiers = compute_heading_tiers(&lines, base_size);
+        let lines = super::preprocess::merge_heading_lines(lines, base_size, &heading_tiers, None);
+        let para_threshold = compute_paragraph_threshold(&lines, base_size);
+        Self {
+            font_stats,
+            base_size,
+            heading_tiers,
+            para_threshold,
+        }
+    }
+}
+
 /// Compute how rare a font size is in the document (0.0 = most common, 1.0 = unique).
 /// Mirrors opendataloader's font rarity boosting approach: heading fonts appear on
 /// far fewer lines than body text, so their percentile rank is high.
